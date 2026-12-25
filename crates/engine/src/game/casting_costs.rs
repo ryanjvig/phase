@@ -23257,27 +23257,11 @@ fn cost_with_needed_symbols_left_to_life(
             ManaOnlyPayment::Paused | ManaOnlyPayment::Short => false,
         }
     })?;
-    let left_to_life = remainders[index].0;
     if let (Some(PaymentContext::Spell(_)), Some(sid)) = (payment_context, source_id) {
-        let has_manual_route = |cost: &ManaCost| {
-            super::casting::spell_payment_manual_route(state, player, sid, cost)
-                == super::casting::ManualPaymentRoute::Feasible
-        };
-        // CR 605.3a: a manual route may pay with less life, or none. Once {X} is chosen
-        // the payment step opens for the caster, so a route for a smaller life payment
-        // counts there too.
-        let x_is_chosen = state
-            .pending_cast
-            .as_deref()
-            .or_else(|| state.waiting_for.pending_cast_ref())
-            .is_some_and(|cast| cast.object_id == sid && cast.ability.chosen_x.is_some());
-        if has_manual_route(cost)
-            || (x_is_chosen
-                && remainders
-                    .iter()
-                    .take_while(|(fewer, _)| *fewer < left_to_life)
-                    .any(|(_, remainder)| has_manual_route(remainder)))
-        {
+        let has_manual_route = super::casting::spell_payment_manual_route(state, player, sid, cost)
+            == super::casting::ManualPaymentRoute::Feasible;
+        // CR 605.3a: a manual route may pay with less life, or none.
+        if has_manual_route {
             return None;
         }
     }
@@ -26424,6 +26408,9 @@ pub fn enter_payment_step(
 
     // CR 601.2h: Auto-finalize only when the shared choice-free classifier
     // proves the real Auto payer can complete the locked obligation.
+    // CR 107.4f + CR 605.3a: It must do so without leaving a symbol to life for the
+    // sake of the rest. Where it can't, the caster may know a cheaper payment by hand,
+    // so the payment step opens; confirming it still leaves the symbols to life.
     let should_auto_finalize = state.pending_cast.as_ref().is_some_and(|pending| {
         if has_tapped_replicate_reservation(state, pending) {
             return false;
@@ -26434,7 +26421,7 @@ pub fn enter_payment_step(
             if super::casting::pending_suspend(pending, player).is_some() {
                 return super::casting::can_pay_suspend_mana(state, player, pending);
             }
-            super::casting::can_pay_cost_after_auto_tap(
+            super::casting::can_pay_cost_tapping_for_every_symbol(
                 state,
                 player,
                 pending.object_id,
@@ -27780,7 +27767,7 @@ pub(super) fn maybe_pause_for_phyrexian_choice(
         effective_payment_context,
     );
 
-    let (shards, payable) = {
+    let (mut shards, payable) = {
         let player_data = preview.players.iter().find(|p| p.id == player)?;
         let shards = mana_payment::compute_phyrexian_shards(
             &player_data.mana_pool,
@@ -27804,6 +27791,7 @@ pub(super) fn maybe_pause_for_phyrexian_choice(
     if !payable {
         return None;
     }
+    offer_mana_where_a_route_pays_it(state, player, source_id, cost, permissions, &mut shards);
 
     // CR 107.4f + CR 601.2h: Pause whenever any shard would deduct life — either
     // because the player explicitly chooses (`ManaOrLife`) or because life is the
@@ -27827,6 +27815,54 @@ pub(super) fn maybe_pause_for_phyrexian_choice(
         spell_object: source_id,
         shards,
     })
+}
+
+/// CR 107.4f + CR 601.2b: which symbols are paid with mana is the player's choice, so
+/// a symbol is not `LifeOnly` when the sources pay for it once life pays the others.
+/// The options come from the pool of one preview, and its taps may miss a payment.
+/// Dismember ({1}{B/P}{B/P}) with Underground Sea and "{1}, {T}: Add one mana of any
+/// color.": the preview filters the Sea's mana, one mana is left, and only life seems to
+/// pay the symbols. But the Sea pays one of them and the other land {1}. So each such
+/// symbol is asked for here as the route it would be chosen with.
+fn offer_mana_where_a_route_pays_it(
+    state: &GameState,
+    player: PlayerId,
+    source_id: ObjectId,
+    cost: &crate::types::mana::ManaCost,
+    permissions: crate::types::mana::CostPermissionContext,
+    shards: &mut [crate::types::game_state::PhyrexianShard],
+) {
+    use crate::types::game_state::{ShardChoice, ShardOptions};
+
+    let crate::types::mana::ManaCost::Cost {
+        shards: symbols, ..
+    } = cost
+    else {
+        return;
+    };
+    // CR 118.3: with less life than the other symbols cost, the preview's answer stays.
+    if shards.len() > permissions.max_life as usize + 1 {
+        return;
+    }
+    let mut answers: Vec<(crate::types::mana::ManaCostShard, bool)> = Vec::new();
+    for position in 0..shards.len() {
+        if shards[position].options != ShardOptions::LifeOnly {
+            continue;
+        }
+        let symbol = symbols[shards[position].shard_index];
+        let known = answers.iter().find(|(asked, _)| *asked == symbol);
+        let pays = known.map(|(_, pays)| *pays).unwrap_or_else(|| {
+            let mut route = vec![ShardChoice::PayLife; shards.len()];
+            route[position] = ShardChoice::PayMana;
+            super::casting::pending_phyrexian_route_is_payable_for(
+                state, player, source_id, cost, &route,
+            )
+        });
+        answers.push((symbol, pays));
+        if pays {
+            shards[position].options = ShardOptions::ManaOrLife;
+        }
+    }
 }
 
 /// CR 107.4f + CR 601.2h: a manually paid activation's actual mana payment — the

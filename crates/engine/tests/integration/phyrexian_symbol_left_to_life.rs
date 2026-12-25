@@ -200,6 +200,17 @@ fn dismember_leaves_only_as_many_symbols_to_life_as_needed() {
 }
 
 #[test]
+fn a_symbol_that_mana_can_pay_is_offered_with_mana() {
+    // CR 601.2b: the Swamp can pay one {B/P} of Dismember and the filter source {1}, so
+    // the prompt must offer that beside life for both symbols. Auto-tap for the whole cost
+    // filters the Swamp's mana, and what is left pays {1} alone.
+    for filter in ["Prismatic Lens", "Unknown Shores", "Talon Gates of Madara"] {
+        let board = board("Dismember", &["Swamp", filter], 20);
+        assert_eq!(board.least_life(), Some(2), "{filter}");
+    }
+}
+
+#[test]
 fn krrik_lets_life_pay_black_symbols_beside_a_filter_source() {
     // K'rrik, Son of Yawgmoth: "For each {B} in a cost, you may pay 2 life rather
     // than pay that mana." Phyrexian Arena is {1}{B}{B}.
@@ -419,10 +430,12 @@ fn an_offered_spell_can_be_completed() {
 
 #[test]
 fn a_chosen_x_keeps_the_manual_route_with_less_life() {
-    // Exsanguinate is {X}{B}{B}, and K'rrik lets life pay each {B}. Both boards make one
+    // Exsanguinate is {X}{B}{B}, and K'rrik lets life pay each {B}. Two boards make one
     // {B} for 2 life, not 4: a Sol Ring through Celestial Prism ("{2}, {T}"), or
-    // Springleaf Drum, which taps K'rrik and is never tapped automatically. The route is
-    // asked for right after X is chosen.
+    // Springleaf Drum, which taps K'rrik and is never tapped automatically. On the third
+    // no life is needed: Lazotep Quarry sacrifices K'rrik for {G}, and Verdant Eidolon
+    // turns it into {B}{B}{B}. The payment step opens after X is chosen, so that the
+    // player can pay by hand.
     let krrik = "K'rrik, Son of Yawgmoth";
     for (permanents, x) in [
         (&[krrik, "Celestial Prism", "Sol Ring", "Sol Ring"][..], 2),
@@ -436,6 +449,7 @@ fn a_chosen_x_keeps_the_manual_route_with_less_life() {
             ],
             3,
         ),
+        (&[krrik, "Lazotep Quarry", "Verdant Eidolon"], 1),
     ] {
         let mut board = board("Exsanguinate", permanents, 20);
         let offer = board.offer().expect("the spell is offered");
@@ -454,6 +468,49 @@ fn a_chosen_x_keeps_the_manual_route_with_less_life() {
             "{permanents:?}: {waiting:?}"
         );
     }
+}
+
+#[test]
+fn a_chosen_x_of_an_ability_keeps_the_manual_route_with_less_life() {
+    // Krumar Initiate's ability costs {X}{B}, {T} and X life. The board is the third one
+    // of `a_chosen_x_keeps_the_manual_route_with_less_life`: mana can pay the {B}.
+    let mut board = board(
+        "Murder",
+        &[
+            "K'rrik, Son of Yawgmoth",
+            "Lazotep Quarry",
+            "Verdant Eidolon",
+            "Krumar Initiate",
+        ],
+        20,
+    );
+    let state = board.runner.state();
+    let initiate = state
+        .battlefield
+        .iter()
+        .copied()
+        .find(|id| state.objects[id].name == "Krumar Initiate")
+        .expect("on the battlefield");
+    let offer = legal_actions(state)
+        .into_iter()
+        .find(|action| {
+            matches!(action, GameAction::ActivateAbility { source_id, .. } if *source_id == initiate)
+        })
+        .expect("the ability is offered");
+    let waiting = board.runner.act(offer).expect("legal").waiting_for;
+    assert!(
+        matches!(waiting, WaitingFor::ChooseXValue { .. }),
+        "{waiting:?}"
+    );
+    let waiting = board
+        .runner
+        .act(GameAction::ChooseX { value: 1 })
+        .expect("payable")
+        .waiting_for;
+    assert!(
+        matches!(waiting, WaitingFor::ManaPayment { player: P0, .. }),
+        "{waiting:?}"
+    );
 }
 
 #[test]

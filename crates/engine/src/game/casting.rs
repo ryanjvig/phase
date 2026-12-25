@@ -29442,6 +29442,26 @@ pub fn can_pay_cost_after_auto_tap_with_probe(
         probe,
         // Casts suspend through `pending_cast`; the live payment resumes.
         PausedManaPayment::Resumable,
+        casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
+    )
+}
+
+/// CR 107.4f + CR 601.2g: [`can_pay_cost_after_auto_tap`] without leaving a symbol to
+/// life for the sake of the rest of the cost.
+pub(super) fn can_pay_cost_tapping_for_every_symbol(
+    state: &GameState,
+    player: PlayerId,
+    source_id: ObjectId,
+    cost: &ManaCost,
+) -> bool {
+    auto_tap_probe(
+        state,
+        player,
+        source_id,
+        cost,
+        None,
+        PausedManaPayment::Resumable,
+        casting_costs::LifeSymbolPlan::TapForEvery,
     )
 }
 
@@ -29511,6 +29531,7 @@ fn auto_tap_probe(
     cost: &crate::types::mana::ManaCost,
     probe: Option<&PriorityCastProbe>,
     paused: PausedManaPayment,
+    life_symbols: casting_costs::LifeSymbolPlan,
 ) -> bool {
     crate::game::perf_counters::record_auto_payment_borrowed_wrapper();
     let mut simulated = state.clone();
@@ -29536,7 +29557,7 @@ fn auto_tap_probe(
             explicit_tap_payment_mode: None,
             paused,
             phyrexian_life_budget: ProbeLifeBudget::AfterAutoTap,
-            life_symbols: casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
+            life_symbols,
         },
     )
 }
@@ -30442,7 +30463,15 @@ fn feasibly_payable_without_x(
     // paid with only `{T}` activations was castable before this predicate
     // existed and must continue to be castable now.
     if let Some(sid) = source_id {
-        if auto_tap_probe(state, player, sid, cost, probe, paused) {
+        if auto_tap_probe(
+            state,
+            player,
+            sid,
+            cost,
+            probe,
+            paused,
+            casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
+        ) {
             return true;
         }
     }
