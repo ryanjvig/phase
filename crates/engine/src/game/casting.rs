@@ -35790,9 +35790,7 @@ pub fn find_eligible_sacrifice_targets(
 }
 
 /// CR 702.62a + CR 118.3: whether the automatic payer can pay `mana` for suspending
-/// `source_id`, which stays in hand to be exiled as the rest of that cost. It taps for
-/// every symbol (CR 107.4f): where that falls short, the manual suspend is offered, and
-/// its player may pay for the symbols with mana made by hand.
+/// `source_id`, which stays in hand to be exiled as the rest of that cost.
 fn suspend_mana_is_payable(
     state: &GameState,
     player: PlayerId,
@@ -35802,14 +35800,7 @@ fn suspend_mana_is_payable(
 ) -> bool {
     let held = [(source_id, ReservedUse::Present)];
     CardHoldScratch::new(state.clone()).probe_holding(&held, |state| {
-        can_pay_ability_mana_cost_after_auto_tap_excluding(
-            state,
-            player,
-            source_id,
-            ability_index,
-            mana,
-            &HashSet::new(),
-        )
+        can_pay_ability_mana_cost_after_auto_tap(state, player, source_id, ability_index, mana)
     })
 }
 
@@ -35881,12 +35872,7 @@ pub(super) fn announced_x_mana_is_payable(
                 } else {
                     ProbeLifeBudget::BeforeAutoTap
                 },
-                // See `suspend_mana_is_payable`.
-                life_symbols: if pending_suspend(pending, player).is_some() {
-                    casting_costs::LifeSymbolPlan::TapForEvery
-                } else {
-                    casting_costs::LifeSymbolPlan::LeaveWhenNeeded
-                },
+                life_symbols: casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
             },
         );
         payable && !mana_ability_cost_payment_is_paused(&board)

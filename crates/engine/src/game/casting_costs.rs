@@ -23225,12 +23225,16 @@ fn cost_with_needed_symbols_left_to_life(
     if state.active_auto_tap_row_policy.is_some() || TAPS_FOR_EVERY_SYMBOL.get() {
         return None;
     }
-    // CR 116.2f + CR 702.62a: a suspend was offered with mana for every symbol.
-    if state
-        .pending_cast
-        .as_deref()
-        .is_some_and(|pending| super::casting::pending_suspend(pending, player).is_some())
-    {
+    // CR 116.2f + CR 702.62a: a suspend taps for every symbol, in its offer and in its
+    // payment. Where that falls short it is offered with manual payment, and its player
+    // may make the mana by hand.
+    if matches!(
+        payment_context,
+        Some(PaymentContext::SpecialAction {
+            action: crate::types::mana::SpecialAction::Suspend,
+            ..
+        })
+    ) {
         return None;
     }
     let life_colors = super::static_abilities::player_life_payment_colors(state, player);

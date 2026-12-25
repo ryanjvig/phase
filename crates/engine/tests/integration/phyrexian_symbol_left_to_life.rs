@@ -601,6 +601,39 @@ fn a_suspend_payable_by_hand_with_less_life_opens_the_payment_step() {
 }
 
 #[test]
+fn confirming_a_suspend_without_the_mana_takes_no_life() {
+    // Roiling Horror, "Suspend X—{X}{B}{B}{B}": with X = 3 the Lens and the Wastes make
+    // only {3}. The payment step opens, and confirming it as it is must be refused.
+    let mut board = board(
+        "Roiling Horror",
+        &[
+            "K'rrik, Son of Yawgmoth",
+            "Prismatic Lens",
+            "Wastes",
+            "Wastes",
+        ],
+        20,
+    );
+    let offer = suspend_offer(&board);
+    board.runner.act(offer).expect("legal");
+    let waiting = board
+        .runner
+        .act(GameAction::ChooseX { value: 3 })
+        .expect("within the limit of the sources")
+        .waiting_for;
+    assert!(
+        matches!(waiting, WaitingFor::ManaPayment { player: P0, .. }),
+        "{waiting:?}"
+    );
+    assert!(board.runner.act(GameAction::PassPriority).is_err());
+    assert_eq!(board.runner.life(P0), 20);
+    assert!(matches!(
+        board.runner.state().waiting_for,
+        WaitingFor::ManaPayment { player: P0, .. }
+    ));
+}
+
+#[test]
 fn a_manual_suspend_offers_only_the_mana_in_the_pool() {
     // Suspended Sentence, "Suspend 3—{1}{B}". The player taps the Wastes and confirms.
     // A manual suspend taps nothing more, so the untapped Swamp can't pay the {B}.
