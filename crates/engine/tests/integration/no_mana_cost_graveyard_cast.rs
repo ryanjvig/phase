@@ -192,6 +192,29 @@ fn underworld_breach_does_not_escape_a_card_with_no_mana_cost() {
     assert_static("Underworld Breach", &[BLOOM, VISION], LOTUS);
 }
 
+/// CR 118.6: an escape whose cost can't be paid gives no permission to cast the
+/// card, so World War Hulk's free next creature spell can't be that card.
+#[test]
+fn underworld_breach_opens_no_free_cast_from_the_graveyard() {
+    let (mut r, ids) = board(&[
+        (P0, "Underworld Breach", Zone::Battlefield),
+        (P0, "World War Hulk", Zone::Hand),
+        (P0, "Asmoranomardicadaistinaculdacar", Zone::Graveyard),
+        (P0, "Grizzly Bears", Zone::Hand),
+        (P0, "Ornithopter", Zone::Graveyard),
+        (P0, "Ornithopter", Zone::Graveyard),
+        (P0, "Ornithopter", Zone::Graveyard),
+    ]);
+    fund(&mut r, "GGCCC");
+    cast(&mut r, ids[1]).expect("World War Hulk is cast");
+    settle(&mut r, None);
+    assert_eq!(pool(&r), 0);
+    assert_refused(&mut r, ids[2]);
+    cast(&mut r, ids[3]).expect("Grizzly Bears is the free creature spell");
+    settle(&mut r, None);
+    assert_eq!(r.state().objects[&ids[3]].zone, Zone::Battlefield);
+}
+
 /// CR 702.34a: the granted flashback cost is the card's mana cost.
 #[test]
 fn lier_does_not_flash_back_a_card_with_no_mana_cost() {

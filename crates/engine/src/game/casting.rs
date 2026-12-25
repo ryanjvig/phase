@@ -2091,9 +2091,10 @@ fn has_harmonize_keyword(state: &GameState, object_id: ObjectId) -> bool {
     super::keywords::effective_harmonize_cost(state, object_id).is_some()
 }
 
-/// CR 702.34: Check if an object has the Flashback keyword.
+/// CR 702.34a + CR 118.6: Check if an object has the Flashback keyword with a
+/// payable cost.
 fn has_flashback_keyword(state: &GameState, object_id: ObjectId) -> bool {
-    super::keywords::object_has_effective_keyword_kind(state, object_id, KeywordKind::Flashback)
+    super::keywords::effective_flashback_cost(state, object_id).is_some()
 }
 
 /// CR 702.187b: Mayhem may be used only "as long as you discarded this card
@@ -2852,7 +2853,9 @@ fn has_effective_graveyard_cast_keyword(
     // keyword checks below are now off-zone-aware and key on `object_id` only.
     _obj: &crate::game::game_object::GameObject,
 ) -> bool {
-    super::keywords::object_has_effective_keyword_kind(state, object_id, KeywordKind::Escape)
+    // CR 118.6: escape or flashback with an unpayable cost casts nothing, so it
+    // doesn't open the graveyard to a pending free cast (World War Hulk) either.
+    super::keywords::effective_escape_data(state, object_id).is_some()
         || has_retrace_keyword(state, object_id)
         || jumpstart_castable_from_graveyard(state, object_id)
         || has_harmonize_keyword(state, object_id)
