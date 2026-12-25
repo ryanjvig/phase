@@ -542,7 +542,7 @@ pub fn resolve_mana_ability(
 
 /// Resolve a mana ability while excluding an in-flight chain of ancestor
 /// mana-ability sources from the cost-payment auto-tap (CR 605.3c). Called by
-/// the casting auto-tap (`auto_tap_mana_sources_inner`) when paying one mana
+/// the casting auto-tap (`auto_tap_mana_sources_for_cost`) when paying one mana
 /// ability's mana sub-cost forces activation of further mana abilities: each
 /// ancestor activation is synchronously suspended mid-payment on the Rust call
 /// stack and must not be re-activated, or the auto-tap recurses infinitely

@@ -23045,8 +23045,9 @@ fn auto_tap_mana_sources_inner(
             row_policy,
         );
     };
-    // Inside a payment (the cost of one of its mana abilities, or its resumption
-    // after a player's choice) the plan is already made.
+    // Inside a payment the cost of a mana ability belongs to that payment's plan.
+    // A payment resumed after a player's choice also comes here: it taps for every
+    // symbol that is left.
     if state.active_auto_tap_row_policy.is_some() {
         return tap(state, cost, events);
     }
