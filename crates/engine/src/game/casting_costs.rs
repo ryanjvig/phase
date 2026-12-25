@@ -23105,6 +23105,86 @@ pub(super) fn excluding_sacrificial_sources(
         .collect()
 }
 
+/// What tapping for a cost shows when none of its symbols is paid with life.
+pub(super) enum ManaOnlyPayment {
+    /// The mana pays the cost; the player can still pay life for `max_life` symbols.
+    Pays {
+        max_life: u32,
+    },
+    /// CR 616.1: the payment stops for a player's choice.
+    Paused,
+    Short,
+}
+
+/// CR 601.2g-h: taps the sources for `cost` on a clone and asks whether their mana
+/// alone pays it.
+pub(super) fn pay_with_mana_alone(
+    state: &GameState,
+    player: PlayerId,
+    cost: &ManaCost,
+    source_id: Option<ObjectId>,
+    excluded_sources: &HashSet<ObjectId>,
+    excluded_penalty: Option<mana_sources::ManaSourcePenalty>,
+    payment_context: Option<&PaymentContext<'_>>,
+) -> ManaOnlyPayment {
+    let mut probe = state.clone();
+    let mut probe_events = Vec::new();
+    auto_tap_mana_sources_for_cost(
+        &mut probe,
+        player,
+        cost,
+        &mut probe_events,
+        source_id,
+        excluded_sources,
+        excluded_penalty,
+        payment_context,
+        None,
+        None,
+        None,
+        None,
+        AutoTapRowPolicy::Choose,
+    );
+    if super::casting::mana_ability_cost_payment_is_paused(&probe)
+        || super::triggers::triggered_mana_carrier_owns_interrupted_payment(&probe)
+    {
+        return ManaOnlyPayment::Paused;
+    }
+    // CR 605.4a: mana the payment adds after the taps (High Tide) counts too.
+    super::triggers::resolve_tap_mana_triggers_inline(&mut probe, &mut probe_events, 0);
+    super::triggers::settle_echo_bonuses_for_preview(&mut probe, &probe_events);
+    let mana_spend_permission = super::casting::player_mana_spend_permission_for_payment(
+        &probe,
+        player,
+        source_id,
+        payment_context,
+    );
+    let permissions = super::static_abilities::build_cost_permission_context_for_payment(
+        &probe,
+        player,
+        mana_spend_permission,
+        payment_context,
+    );
+    let pays = probe.players.iter().any(|payer| {
+        payer.id == player
+            && mana_payment::can_pay_for_spell(
+                &payer.mana_pool,
+                cost,
+                payment_context,
+                crate::types::mana::CostPermissionContext {
+                    max_life: 0,
+                    ..permissions
+                },
+            )
+    });
+    if pays {
+        ManaOnlyPayment::Pays {
+            max_life: permissions.max_life,
+        }
+    } else {
+        ManaOnlyPayment::Short
+    }
+}
+
 /// CR 107.4f + CR 601.2g: the part of `cost` to tap for when the cost can be paid
 /// only if one or more of its symbols are left to life, or `None` to tap for every
 /// symbol.
@@ -23151,59 +23231,31 @@ fn cost_with_needed_symbols_left_to_life(
         source_id,
         payment_context,
     );
-    let permissions = |state: &GameState| {
-        super::static_abilities::build_cost_permission_context_for_payment(
-            state,
-            player,
-            mana_spend_permission,
-            payment_context,
-        )
-    };
     let sources = excluding_sacrificial_sources(state, player, excluded_sources);
     // The life a source gains is not counted; the life it costs is.
-    let max_life = permissions(state).max_life;
+    let max_life = super::static_abilities::build_cost_permission_context_for_payment(
+        state,
+        player,
+        mana_spend_permission,
+        payment_context,
+    )
+    .max_life;
     let mut remainders = mana_payment::costs_with_symbols_left_to_life(cost, life_colors, max_life);
     let index = remainders.iter().position(|(left_to_life, remainder)| {
-        let mut probe = state.clone();
-        let mut probe_events = Vec::new();
-        auto_tap_mana_sources_for_cost(
-            &mut probe,
+        match pay_with_mana_alone(
+            state,
             player,
             remainder,
-            &mut probe_events,
             source_id,
             &sources,
             Some(mana_sources::ManaSourcePenalty::Sacrifices),
             payment_context,
-            None,
-            None,
-            None,
-            None,
-            AutoTapRowPolicy::Choose,
-        );
-        // CR 616.1: a payment that stops for a choice has not shown that it pays.
-        if super::casting::mana_ability_cost_payment_is_paused(&probe)
-            || super::triggers::triggered_mana_carrier_owns_interrupted_payment(&probe)
-        {
-            return false;
+        ) {
+            // The life the sources cost is spent by then.
+            ManaOnlyPayment::Pays { max_life } => *left_to_life <= max_life,
+            // CR 616.1: a payment that stops for a choice has not shown that it pays.
+            ManaOnlyPayment::Paused | ManaOnlyPayment::Short => false,
         }
-        // CR 605.4a: mana the payment adds after the taps (High Tide) counts too.
-        super::triggers::resolve_tap_mana_triggers_inline(&mut probe, &mut probe_events, 0);
-        super::triggers::settle_echo_bonuses_for_preview(&mut probe, &probe_events);
-        let permissions = permissions(&probe);
-        *left_to_life <= permissions.max_life
-            && probe.players.iter().any(|payer| {
-                payer.id == player
-                    && mana_payment::can_pay_for_spell(
-                        &payer.mana_pool,
-                        remainder,
-                        payment_context,
-                        crate::types::mana::CostPermissionContext {
-                            max_life: 0,
-                            ..permissions
-                        },
-                    )
-            })
     })?;
     let left_to_life = remainders[index].0;
     if let (Some(PaymentContext::Spell(_)), Some(sid)) = (payment_context, source_id) {

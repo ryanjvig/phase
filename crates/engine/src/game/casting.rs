@@ -32403,27 +32403,40 @@ fn excluded_sources_after_phyrexian_choices(
     payment_context: Option<&PaymentContext<'_>>,
     excluded_sources: &HashSet<ObjectId>,
 ) -> HashSet<ObjectId> {
-    let pays_without = |excluded: &HashSet<ObjectId>| {
-        cost_is_payable_tapping_for_every_symbol(
+    let life_payments = choices
+        .iter()
+        .filter(|choice| matches!(choice, crate::types::game_state::ShardChoice::PayLife))
+        .count();
+    if life_payments == 0 {
+        return excluded_sources.clone();
+    }
+    // The symbols that are left were chosen to be paid with mana, and the sources must
+    // leave the life for the others.
+    let falls_short = |excluded: &HashSet<ObjectId>| {
+        match casting_costs::pay_with_mana_alone(
             state,
             player,
-            Some(source_id),
             tap_cost,
+            Some(source_id),
             excluded,
+            None,
             payment_context,
-        )
+        ) {
+            casting_costs::ManaOnlyPayment::Pays { max_life } => life_payments > max_life as usize,
+            // CR 616.1: the payment goes on after the player's choice.
+            casting_costs::ManaOnlyPayment::Paused => false,
+            casting_costs::ManaOnlyPayment::Short => true,
+        }
     };
-    if !choices.contains(&crate::types::game_state::ShardChoice::PayLife)
-        || pays_without(excluded_sources)
-    {
+    if !falls_short(excluded_sources) {
         return excluded_sources.clone();
     }
     let without_sacrifice =
         casting_costs::excluding_sacrificial_sources(state, player, excluded_sources);
-    if pays_without(&without_sacrifice) {
-        without_sacrifice
-    } else {
+    if falls_short(&without_sacrifice) {
         excluded_sources.clone()
+    } else {
+        without_sacrifice
     }
 }
 

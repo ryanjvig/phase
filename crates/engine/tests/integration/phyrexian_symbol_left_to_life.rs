@@ -532,7 +532,18 @@ fn a_choice_of_life_is_paid_from_the_sources_of_the_offer() {
     let permanents = [krrik, "Transmogrant Altar", "Mountain"];
     let arena = board("Phyrexian Arena", &permanents, 20);
     assert_eq!(arena.least_life(), Some(4));
-    // The same for Exsanguinate ({X}{B}{B}) with X = 1.
+    // Murder is {1}{B}{B}: 2 life for the {U/B} of Sunken Ruins, whose {B}{B} pays {1}{B},
+    // and 2 life for the other {B}. The {B} chosen to be paid with mana needs mana.
+    let murder = board("Murder", &[krrik, "Sunken Ruins", "Transmogrant Altar"], 5);
+    assert_eq!(murder.least_life(), Some(4));
+    // Sheoldred's Edict is {1}{B}. At 3 life the Altar's own {B} would take the life for {B}.
+    let edict = board(
+        "Sheoldred's Edict",
+        &[krrik, "Sunken Ruins", "Transmogrant Altar"],
+        3,
+    );
+    assert_eq!(edict.least_life(), Some(2));
+    // The same as Phyrexian Arena for Exsanguinate ({X}{B}{B}) with X = 1.
     let exsanguinate = board("Exsanguinate", &permanents, 20);
     let x_is_one = |action: &GameAction| match action {
         GameAction::ChooseX { value } => *value == 1,
