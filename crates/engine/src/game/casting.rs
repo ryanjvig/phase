@@ -4937,7 +4937,7 @@ pub(super) fn cast_has_elected_alternative_cost(
 /// excluded here. Methods with their own alternative cost never elect this
 /// slot (`selected_object_cast_permission_index`).
 ///
-/// From a graveyard, a permission (CR 601.2a), retrace (CR 702.81a), jump-start
+/// From a graveyard, a permission (CR 601.2f), retrace (CR 702.81a), jump-start
 /// (CR 702.133a) and aftermath (CR 702.127a) replace no mana cost, so their
 /// casts pay the printed one. Adventure isn't listed: Lindblum, Industrial
 /// Regency has no mana cost, but its Adventure has its own.
@@ -4983,7 +4983,7 @@ pub(super) fn cast_pays_nonexistent_printed_cost(
                         ManaCost::NoCost
                     )
             }
-            // CR 701.17d: a paid play permission on a card that was milled
+            // CR 701.17c: a paid play permission on a card that was milled
             // (Ark of Hunger) stays with it in the graveyard.
             crate::types::ability::CastingPermission::PlayFromExile { .. } => {
                 origin == Zone::Graveyard

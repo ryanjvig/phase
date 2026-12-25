@@ -259,7 +259,7 @@ fn green_goblin_does_not_mayhem_a_card_with_no_mana_cost() {
     assert_refused(&mut r, ids[2]);
 }
 
-/// CR 701.17d: Ark of Hunger's permission applies to the card in the graveyard.
+/// CR 701.17c: Ark of Hunger's permission applies to the card in the graveyard.
 #[test]
 fn ark_of_hunger_does_not_cast_a_milled_card_with_no_mana_cost() {
     for card in [LOTUS, BLOOM] {
