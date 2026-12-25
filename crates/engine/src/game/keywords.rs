@@ -530,8 +530,8 @@ pub fn instance_elected_kind(variant: CastingVariant) -> Option<KeywordKind> {
 /// grant off the battlefield), passing over instances with an unpayable cost
 /// (CR 118.6) while the card has a payable one. For an instance-elected method
 /// this is the cast route the engine took before casts announced an instance; AI
-/// reach prices its first pass from it so that pass stays exactly the earlier
-/// one.
+/// reach prices its first pass from it so that pass stays the earlier one, except
+/// where the latest instance's cost is unpayable.
 pub(crate) fn default_keyword_instance(
     state: &GameState,
     object_id: ObjectId,
