@@ -2853,8 +2853,9 @@ fn has_effective_graveyard_cast_keyword(
     // keyword checks below are now off-zone-aware and key on `object_id` only.
     _obj: &crate::game::game_object::GameObject,
 ) -> bool {
-    // CR 118.6: escape or flashback with an unpayable cost casts nothing, so it
-    // doesn't open the graveyard to a pending free cast (World War Hulk) either.
+    // CR 702.138a + CR 118.6: escape casts the card only for its escape cost, and
+    // that cost can be unpayable. Then it doesn't open the graveyard to another
+    // alternative cost, a pending free cast (World War Hulk), either (CR 118.9a).
     super::keywords::effective_escape_data(state, object_id).is_some()
         || has_retrace_keyword(state, object_id)
         || jumpstart_castable_from_graveyard(state, object_id)

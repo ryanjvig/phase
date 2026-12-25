@@ -192,8 +192,8 @@ fn underworld_breach_does_not_escape_a_card_with_no_mana_cost() {
     assert_static("Underworld Breach", &[BLOOM, VISION], LOTUS);
 }
 
-/// CR 118.6: an escape whose cost can't be paid gives no permission to cast the
-/// card, so World War Hulk's free next creature spell can't be that card.
+/// CR 702.138a + CR 118.9a: escape casts the card only for the escape cost, here
+/// an unpayable one, and World War Hulk's free cast can't replace that cost.
 #[test]
 fn underworld_breach_opens_no_free_cast_from_the_graveyard() {
     let (mut r, ids) = board(&[
