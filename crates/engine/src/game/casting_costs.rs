@@ -23209,9 +23209,9 @@ pub(super) fn pay_with_mana_alone(
 /// It is a last resort: `None` whenever tapping for every symbol pays, stops for a
 /// player's choice, or the caster of a spell has a manual route, so none of those
 /// payments changes. An activation's manual payment is preferred where it is offered
-/// (`casting::activation_offer_payment_mode`). The remainder with the fewest life payments whose mana the sources
-/// really make is taken. Sacrificial sources are not used, because their
-/// sacrifice is the player's choice.
+/// (`casting::activation_offer_payment_mode`). The remainder with the fewest life
+/// payments whose mana the sources really make is taken. Sacrificial sources are not
+/// used, because their sacrifice is the player's choice.
 fn cost_with_needed_symbols_left_to_life(
     state: &GameState,
     player: PlayerId,
