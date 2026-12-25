@@ -23237,15 +23237,7 @@ fn auto_tap_mana_sources_inner(
     // The row policy is decided once for the whole payment and inherited by every
     // nested mana sub-cost payment, so sibling sub-costs are funded under the plan
     // that was verified for them together.
-    let (
-        AutoTapPlan {
-            mut to_tap,
-            used_sources,
-            activation_order,
-            ..
-        },
-        nested_row_policy,
-    ) = residual_plans
+    let mut chosen = residual_plans
         .into_inner()
         .into_iter()
         .find(|(chosen, _)| *chosen == residual)
@@ -23287,6 +23279,72 @@ fn auto_tap_mana_sources_inner(
             });
             plan
         });
+    // CR 107.4f: a source spent on a symbol that life could pay (or on the
+    // activation cost of the ability that makes its color) can leave the rest of
+    // the cost short. Plan again with such symbols left to life, preferring a plan
+    // whose own mana sub-costs are proven payable.
+    if !chosen.0.covers_cost {
+        let permissions = super::static_abilities::build_cost_permission_context_for_payment(
+            state,
+            player,
+            mana_spend_permission,
+            effective_ctx,
+        );
+        let mut covering = None;
+        for remainder in mana_payment::costs_with_symbols_left_to_life(
+            &residual,
+            permissions.life_colors,
+            permissions.max_life,
+        ) {
+            let Some(requirements) = AutoTapRequirements::new(&remainder, mana_spend_permission)
+            else {
+                continue;
+            };
+            let plan = choose_auto_tap_plan(
+                state,
+                &snapshot.mana_trigger_sources,
+                available,
+                &requirements,
+                effective_ctx,
+                row_policy,
+                floating_mana,
+                output_projection,
+            );
+            if !plan.0.covers_cost {
+                continue;
+            }
+            let sub_costs_payable = !plan
+                .0
+                .to_tap
+                .iter()
+                .any(|option| mana_source_has_mana_sub_cost(state, option))
+                || planned_mana_sub_costs_fundable(
+                    state,
+                    &snapshot.mana_trigger_sources,
+                    available,
+                    &plan.0,
+                    &mut plan.0.used_sources.clone(),
+                    floating_mana,
+                    plan.1,
+                    output_projection,
+                );
+            if sub_costs_payable {
+                covering = Some(plan);
+                break;
+            }
+            covering.get_or_insert(plan);
+        }
+        chosen = covering.unwrap_or(chosen);
+    }
+    let (
+        AutoTapPlan {
+            mut to_tap,
+            used_sources,
+            activation_order,
+            ..
+        },
+        nested_row_policy,
+    ) = chosen;
 
     // Phase 3: activate each selected mana source.
     //

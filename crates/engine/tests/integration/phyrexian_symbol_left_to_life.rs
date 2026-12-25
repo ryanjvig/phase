@@ -1,0 +1,182 @@
+//! A Phyrexian symbol can be paid with 2 life (CR 107.4f), so a spell is payable
+//! when the mana sources cover the rest of its cost.
+//!
+//! Auto-tap looked for mana for every such symbol first. Beside a source with
+//! "{1}, {T}: Add one mana of any color." it spent mana on the activation cost to
+//! make the symbol's color, came up short, and the spell was not offered. Phyrexian
+//! Metamorph ({3}{U/P}) with Mana Crypt and Talon Gates of Madara is the smallest
+//! case: three colorless mana and 2 life pay for it.
+
+use engine::ai_support::legal_actions;
+use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
+use engine::game::scenario_db::GameScenarioDbExt;
+use engine::types::actions::GameAction;
+use engine::types::game_state::{ShardChoice, WaitingFor};
+use engine::types::identifiers::ObjectId;
+use engine::types::phase::Phase;
+use engine::types::zones::Zone;
+use engine::types::TargetRef;
+
+use crate::support::shared_card_db;
+
+use ShardChoice::{PayLife, PayMana};
+
+struct Board {
+    runner: GameRunner,
+    spell: ObjectId,
+    creature: ObjectId,
+}
+
+/// P0's main phase with `permanents` untapped and `spell` in hand; P1 has a
+/// Grizzly Bears to target.
+fn board(spell: &str, permanents: &[&str], life: i32) -> Board {
+    let db = shared_card_db().expect("the card fixture is committed");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain).with_life(P0, life);
+    for name in permanents {
+        scenario.add_real_card(P0, name, Zone::Battlefield, db);
+    }
+    let creature = scenario.add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db);
+    let spell = scenario.add_real_card(P0, spell, Zone::Hand, db);
+    let runner = scenario.build();
+    assert!(runner.state().stack.is_empty());
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { player } if player == P0
+    ));
+    Board {
+        runner,
+        spell,
+        creature,
+    }
+}
+
+impl Board {
+    fn offer(&self) -> Option<GameAction> {
+        legal_actions(self.runner.state()).into_iter().find(
+            |action| matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == self.spell),
+        )
+    }
+
+    /// Casts the offered spell with automatic payment, paying its life-payable
+    /// symbols as `choices` says. The prompt for them must come exactly once.
+    /// Returns the life paid.
+    fn cast(&mut self, choices: &[ShardChoice]) -> i32 {
+        let before = self.runner.life(P0);
+        let offer = self.offer().expect("the spell is offered");
+        let mut waiting = self
+            .runner
+            .act(offer)
+            .expect("the offer is legal")
+            .waiting_for;
+        let mut prompts = 0;
+        for _ in 0..4 {
+            let answer = match &waiting {
+                WaitingFor::Priority { .. } => break,
+                WaitingFor::TargetSelection { player: P0, .. } => GameAction::ChooseTarget {
+                    target: Some(TargetRef::Object(self.creature)),
+                },
+                WaitingFor::PhyrexianPayment {
+                    player: P0, shards, ..
+                } => {
+                    prompts += 1;
+                    assert_eq!(shards.len(), choices.len(), "{shards:?}");
+                    GameAction::SubmitPhyrexianChoices {
+                        choices: choices.to_vec(),
+                    }
+                }
+                other => panic!("unexpected prompt while casting: {other:?}"),
+            };
+            waiting = self
+                .runner
+                .act(answer)
+                .expect("the answer is legal")
+                .waiting_for;
+        }
+        assert!(
+            matches!(waiting, WaitingFor::Priority { .. }),
+            "{waiting:?}"
+        );
+        assert_eq!(prompts, 1, "one prompt for the life-payable symbols");
+        assert_eq!(
+            self.runner.state().objects[&self.spell].zone,
+            Zone::Stack,
+            "the spell is cast"
+        );
+        before - self.runner.life(P0)
+    }
+}
+
+#[test]
+fn metamorph_is_cast_with_life_beside_a_filter_source() {
+    // CR 107.4f + CR 601.2g: {3} from the colorless mana, 2 life for {U/P}.
+    for permanents in [
+        &["Mana Crypt", "Talon Gates of Madara"][..],
+        &["Talon Gates of Madara", "Mana Crypt"],
+        &["Sol Ring", "Unknown Shores"],
+        // The same ability on an artifact.
+        &["Mana Crypt", "Prismatic Lens"],
+        // No filter source: offered before as well.
+        &["Mana Crypt", "Wastes"],
+    ] {
+        let mut board = board("Phyrexian Metamorph", permanents, 20);
+        assert_eq!(board.cast(&[PayLife]), 2, "{permanents:?}");
+    }
+}
+
+#[test]
+fn a_symbol_the_sources_can_pay_costs_no_life() {
+    // Mana Crypt and Sol Ring make four: one through the Gates for {U}, three for {3}.
+    let mut board = board(
+        "Phyrexian Metamorph",
+        &["Mana Crypt", "Sol Ring", "Talon Gates of Madara"],
+        20,
+    );
+    assert_eq!(board.cast(&[PayMana]), 0);
+}
+
+#[test]
+fn dismember_leaves_only_as_many_symbols_to_life_as_needed() {
+    // {1}{B/P}{B/P}: Prismatic Lens alone pays {1}; a Swamp beside it pays one {B/P}.
+    for (permanents, choices, life) in [
+        (&["Prismatic Lens"][..], [PayLife, PayLife], 4),
+        (&["Prismatic Lens", "Swamp"], [PayMana, PayLife], 2),
+        (&["Prismatic Lens", "Swamp"], [PayLife, PayLife], 4),
+        (&["Unknown Shores", "Swamp"], [PayMana, PayLife], 2),
+    ] {
+        let mut board = board("Dismember", permanents, 20);
+        assert_eq!(board.cast(&choices), life, "{permanents:?}");
+    }
+}
+
+#[test]
+fn krrik_lets_life_pay_black_symbols_beside_a_filter_source() {
+    // K'rrik, Son of Yawgmoth: "For each {B} in a cost, you may pay 2 life rather
+    // than pay that mana." Phyrexian Arena is {1}{B}{B}.
+    let mut board = board(
+        "Phyrexian Arena",
+        &["K'rrik, Son of Yawgmoth", "Unknown Shores"],
+        20,
+    );
+    assert_eq!(board.cast(&[PayLife, PayLife]), 4);
+}
+
+#[test]
+fn life_that_cannot_be_paid_does_not_make_the_spell_payable() {
+    let sources = ["Mana Crypt", "Talon Gates of Madara"];
+    // CR 119.4: 2 life can be paid only with 2 or more.
+    assert!(board("Phyrexian Metamorph", &sources, 1).offer().is_none());
+    assert!(board("Phyrexian Metamorph", &sources, 3).offer().is_some());
+    // Yasharn, Implacable Earth: "Players can't pay life or sacrifice nonland
+    // permanents to cast spells or activate abilities."
+    let with_yasharn = [sources[0], sources[1], "Yasharn, Implacable Earth"];
+    assert!(board("Phyrexian Metamorph", &with_yasharn, 20)
+        .offer()
+        .is_none());
+    // Two mana are not three, whatever life pays.
+    assert!(board("Phyrexian Metamorph", &["Mana Crypt"], 20)
+        .offer()
+        .is_none());
+    // Two life payments need 4 life (CR 119.4 for each).
+    assert!(board("Dismember", &["Prismatic Lens"], 3).offer().is_none());
+}
