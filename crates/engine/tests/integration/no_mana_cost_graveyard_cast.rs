@@ -1,0 +1,360 @@
+//! CR 118.6 + CR 202.1b + CR 601.2h: a card with no mana cost has an unpayable cost, so neither a
+//! permission to cast it from a graveyard nor a granted alternative cost "equal to its mana cost"
+//! casts it. A printed {0} (Black Lotus) is payable, and so is an alternative cost of another
+//! kind (CR 118.6a).
+
+use crate::support::shared_card_db;
+use engine::ai_support::legal_actions;
+use engine::game::combat::AttackTarget;
+use engine::game::keywords::effective_keyword_instances;
+use engine::game::printed_cards::rehydrate_game_from_card_db;
+use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
+use engine::game::scenario_db::GameScenarioDbExt;
+use engine::types::ability::TargetRef;
+use engine::types::actions::GameAction;
+use engine::types::game_state::{CastPaymentMode, WaitingFor};
+use engine::types::identifiers::ObjectId;
+use engine::types::keywords::{FlashbackCost, Keyword, KeywordKind};
+use engine::types::mana::{ManaCost, ManaType, ManaUnit};
+use engine::types::phase::Phase;
+use engine::types::player::PlayerId;
+use engine::types::zones::Zone;
+
+const BLOOM: &str = "Lotus Bloom";
+const VISION: &str = "Ancestral Vision";
+const LOTUS: &str = "Black Lotus";
+const DIVINATION: &str = "Divination";
+
+/// P0's precombat main phase with the named real cards added, each player with
+/// a five-card library below them, and no mana in the pools.
+fn board(cards: &[(PlayerId, &str, Zone)]) -> (GameRunner, Vec<ObjectId>) {
+    let db = shared_card_db().expect("the integration card database");
+    let mut s = GameScenario::new();
+    s.at_phase(Phase::PreCombatMain);
+    let ids = cards
+        .iter()
+        .map(|&(player, name, zone)| s.add_real_card(player, name, zone, db))
+        .collect();
+    for player in [P0, P1] {
+        for _ in 0..5 {
+            s.add_real_card(player, "Ornithopter", Zone::Library, db);
+        }
+    }
+    let mut r = s.build();
+    rehydrate_game_from_card_db(r.state_mut(), db);
+    (r, ids)
+}
+
+fn fund(r: &mut GameRunner, mana: &str) {
+    for symbol in mana.chars() {
+        let mana = match symbol {
+            'W' => ManaType::White,
+            'U' => ManaType::Blue,
+            'B' => ManaType::Black,
+            'R' => ManaType::Red,
+            'G' => ManaType::Green,
+            _ => ManaType::Colorless,
+        };
+        let unit = ManaUnit::new(mana, ObjectId(0), false, vec![]);
+        r.state_mut().players[0].mana_pool.add(unit);
+    }
+}
+
+fn pool(r: &GameRunner) -> usize {
+    r.state().players[0].mana_pool.total()
+}
+
+fn offered(r: &GameRunner, card: ObjectId) -> bool {
+    legal_actions(r.state()).iter().any(
+        |action| matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == card),
+    )
+}
+
+fn cast(r: &mut GameRunner, card: ObjectId) -> Result<(), String> {
+    let card_id = r.state().objects[&card].card_id;
+    r.act(GameAction::CastSpell {
+        object_id: card,
+        card_id,
+        targets: vec![],
+        payment_mode: CastPaymentMode::Auto,
+    })
+    .map(|_| ())
+    .map_err(|error| format!("{error:?}"))
+}
+
+/// `card` is in a graveyard, isn't offered, and a cast of it changes nothing.
+fn assert_refused(r: &mut GameRunner, card: ObjectId) {
+    let object = &r.state().objects[&card];
+    let name = object.name.clone();
+    assert_eq!(object.zone, Zone::Graveyard, "{name}");
+    assert_eq!(object.mana_cost, ManaCost::NoCost, "{name}");
+    let before = pool(r);
+    assert!(!offered(r, card), "{name} is offered");
+    assert!(cast(r, card).is_err(), "{name} is cast");
+    assert_eq!(r.state().objects[&card].zone, Zone::Graveyard, "{name}");
+    assert_eq!(pool(r), before, "{name}");
+    assert!(matches!(r.state().waiting_for, WaitingFor::Priority { .. }));
+}
+
+/// The control beside a refused card, cast on a copy of the board.
+fn assert_control(r: &GameRunner, card: ObjectId) -> GameRunner {
+    let mut copy = GameRunner::from_state(r.state().clone());
+    assert_castable(&mut copy, card);
+    copy
+}
+
+/// `card` is in a graveyard, is offered, and its cast begins.
+fn assert_castable(r: &mut GameRunner, card: ObjectId) {
+    let object = &r.state().objects[&card];
+    let name = object.name.clone();
+    assert_eq!(object.zone, Zone::Graveyard, "{name}");
+    assert!(offered(r, card), "{name} isn't offered");
+    cast(r, card).unwrap_or_else(|error| panic!("{name}: {error}"));
+}
+
+/// Passes priority until the stack is empty, taking each optional effect and
+/// answering each target prompt with `target`; any other prompt fails.
+fn settle(r: &mut GameRunner, target: Option<TargetRef>) {
+    for _ in 0..40 {
+        let action = match &r.state().waiting_for {
+            WaitingFor::Priority { .. } if r.state().stack.is_empty() => return,
+            WaitingFor::Priority { .. } => GameAction::PassPriority,
+            WaitingFor::OptionalEffectChoice { .. } => {
+                GameAction::DecideOptionalEffect { accept: true }
+            }
+            WaitingFor::TargetSelection { .. } | WaitingFor::TriggerTargetSelection { .. } => {
+                assert!(target.is_some(), "an unexpected target prompt");
+                GameAction::ChooseTarget {
+                    target: target.clone(),
+                }
+            }
+            other => panic!("unexpected prompt {other:?}"),
+        };
+        r.act(action).expect("the answer is accepted");
+    }
+    panic!("the stack didn't empty");
+}
+
+/// P0 has `source` on the battlefield, a land in hand, and `refused`,
+/// `control` and three Ornithopters in the graveyard: `control` is castable
+/// and each `refused` is refused.
+fn assert_static(source: &str, refused: &[&str], control: &str) {
+    let mut cards = vec![
+        (P0, source, Zone::Battlefield),
+        (P0, "Forest", Zone::Hand),
+        (P0, control, Zone::Graveyard),
+    ];
+    cards.extend(["Ornithopter"; 3].map(|name| (P0, name, Zone::Graveyard)));
+    cards.extend(refused.iter().map(|&name| (P0, name, Zone::Graveyard)));
+    let (mut r, ids) = board(&cards);
+    fund(&mut r, "WUBRGCC");
+    assert_control(&r, ids[2]);
+    for &card in &ids[6..] {
+        assert_refused(&mut r, card);
+    }
+}
+
+#[test]
+fn yawgmoths_will_does_not_cast_a_card_with_no_mana_cost() {
+    let (mut r, ids) = board(&[
+        (P0, "Yawgmoth's Will", Zone::Hand),
+        (P0, BLOOM, Zone::Graveyard),
+        (P0, LOTUS, Zone::Graveyard),
+    ]);
+    fund(&mut r, "BCCUU");
+    cast(&mut r, ids[0]).expect("Yawgmoth's Will is cast");
+    settle(&mut r, None);
+    let mut control = assert_control(&r, ids[2]);
+    settle(&mut control, None);
+    assert_eq!(control.state().objects[&ids[2]].zone, Zone::Battlefield);
+    assert_refused(&mut r, ids[1]);
+}
+
+#[test]
+fn lurrus_does_not_cast_a_card_with_no_mana_cost() {
+    assert_static("Lurrus of the Dream-Den", &[BLOOM], LOTUS);
+}
+
+#[test]
+fn kess_does_not_cast_a_card_with_no_mana_cost() {
+    assert_static("Kess, Dissident Mage", &[VISION], DIVINATION);
+}
+
+/// CR 702.81a: retrace adds a discard to the mana cost and doesn't replace it.
+#[test]
+fn six_does_not_retrace_a_card_with_no_mana_cost() {
+    assert_static("Six", &[BLOOM], LOTUS);
+}
+
+/// CR 702.138a: the granted escape cost includes the card's mana cost.
+#[test]
+fn underworld_breach_does_not_escape_a_card_with_no_mana_cost() {
+    assert_static("Underworld Breach", &[BLOOM, VISION], LOTUS);
+}
+
+/// CR 702.34a: the granted flashback cost is the card's mana cost.
+#[test]
+fn lier_does_not_flash_back_a_card_with_no_mana_cost() {
+    assert_static("Lier, Disciple of the Drowned", &[VISION], DIVINATION);
+}
+
+/// `mage`, cast for `mana`, gives its keyword to `card` in the graveyard.
+fn granted_by_mage(mage: &str, mana: &str, card: &str, keyword: KeywordKind) {
+    let (mut r, ids) = board(&[(P0, card, Zone::Graveyard), (P0, mage, Zone::Hand)]);
+    fund(&mut r, mana);
+    cast(&mut r, ids[1]).expect("the Mage is cast");
+    settle(&mut r, Some(TargetRef::Object(ids[0])));
+    assert_eq!(
+        effective_keyword_instances(r.state(), ids[0], keyword).len(),
+        1,
+        "{mage} grants its keyword to {card}"
+    );
+    fund(&mut r, "UCC");
+    if card == VISION {
+        assert_refused(&mut r, ids[0]);
+    } else {
+        assert_castable(&mut r, ids[0]);
+    }
+}
+
+#[test]
+fn snapcaster_mage_does_not_flash_back_a_card_with_no_mana_cost() {
+    for card in [DIVINATION, VISION] {
+        granted_by_mage("Snapcaster Mage", "UC", card, KeywordKind::Flashback);
+    }
+}
+
+/// CR 702.180a: the granted harmonize cost is the card's mana cost.
+#[test]
+fn songcrafter_mage_does_not_harmonize_a_card_with_no_mana_cost() {
+    for card in [DIVINATION, VISION] {
+        granted_by_mage("Songcrafter Mage", "GUR", card, KeywordKind::Harmonize);
+    }
+}
+
+/// CR 702.187b: the granted mayhem cost is the card's mana cost, for a card
+/// discarded this turn.
+#[test]
+fn green_goblin_does_not_mayhem_a_card_with_no_mana_cost() {
+    let (mut r, ids) = board(&[
+        (P0, "Green Goblin", Zone::Battlefield),
+        (P0, "Careful Study", Zone::Hand),
+        (P0, BLOOM, Zone::Hand),
+        (P0, LOTUS, Zone::Hand),
+    ]);
+    fund(&mut r, "UCC");
+    cast(&mut r, ids[1]).expect("Careful Study is cast");
+    while matches!(r.state().waiting_for, WaitingFor::Priority { .. }) {
+        r.act(GameAction::PassPriority).expect("priority passes");
+    }
+    assert!(matches!(
+        r.state().waiting_for,
+        WaitingFor::DiscardChoice { player: P0, .. }
+    ));
+    let cards = ids[2..].to_vec();
+    r.act(GameAction::SelectCards { cards })
+        .expect("Lotus Bloom and Black Lotus are discarded");
+    settle(&mut r, None);
+    assert_control(&r, ids[3]);
+    assert_refused(&mut r, ids[2]);
+}
+
+/// CR 701.17d: Ark of Hunger's permission applies to the card in the graveyard.
+#[test]
+fn ark_of_hunger_does_not_cast_a_milled_card_with_no_mana_cost() {
+    for card in [LOTUS, BLOOM] {
+        let (mut r, ids) = board(&[
+            (P0, "Ark of Hunger", Zone::Battlefield),
+            (P0, card, Zone::Library),
+        ]);
+        assert_eq!(r.state().players[0].library.front(), Some(&ids[1]));
+        fund(&mut r, "UCC");
+        r.activate(ids[0], 0).resolve();
+        assert!(!r.state().objects[&ids[1]].casting_permissions.is_empty());
+        if card == BLOOM {
+            assert_refused(&mut r, ids[1]);
+        } else {
+            assert_castable(&mut r, ids[1]);
+        }
+    }
+}
+
+/// CR 113.2c + CR 118.9a: of two flashback instances, only the one with a
+/// payable cost casts the card, whichever was granted last.
+#[test]
+fn the_fugitive_doctors_flashback_stays_payable_beside_liers() {
+    let lier_grant = Keyword::Flashback(FlashbackCost::Mana(ManaCost::SelfManaCost));
+    for lier_zone in [Zone::Battlefield, Zone::Hand] {
+        let (mut r, ids) = board(&[
+            (P0, "The Fugitive Doctor", Zone::Battlefield),
+            (P0, "Lier, Disciple of the Drowned", lier_zone),
+            (P0, VISION, Zone::Graveyard),
+            (P0, "Thraben Inspector", Zone::Hand),
+        ]);
+        let [doctor, lier, vision, inspector] = ids[..] else {
+            unreachable!()
+        };
+        fund(&mut r, "W");
+        cast(&mut r, inspector).expect("Thraben Inspector is cast");
+        settle(&mut r, None);
+        r.advance_to_combat();
+        r.declare_attackers(&[(doctor, AttackTarget::Player(P1))])
+            .expect("the Doctor attacks");
+        for _ in 0..40 {
+            let state = r.state();
+            let action = match &state.waiting_for {
+                WaitingFor::Priority { .. } if state.phase == Phase::PostCombatMain => break,
+                WaitingFor::Priority { .. } => GameAction::PassPriority,
+                WaitingFor::OptionalEffectChoice { .. } => {
+                    GameAction::DecideOptionalEffect { accept: true }
+                }
+                WaitingFor::PayCost { choices, .. } => GameAction::SelectCards {
+                    cards: choices.clone(),
+                },
+                WaitingFor::TriggerTargetSelection { .. } => GameAction::ChooseTarget {
+                    target: Some(TargetRef::Object(vision)),
+                },
+                other => panic!("unexpected prompt {other:?}"),
+            };
+            r.act(action).expect("the answer is accepted");
+        }
+        if lier_zone == Zone::Hand {
+            fund(&mut r, "UUCCC");
+            cast(&mut r, lier).expect("Lier is cast");
+            settle(&mut r, None);
+        }
+        let instances = effective_keyword_instances(r.state(), vision, KeywordKind::Flashback);
+        assert_eq!(instances.len(), 2, "{instances:?}");
+        let lier_last = instances[1] == lier_grant;
+        assert_eq!(lier_last, lier_zone == Zone::Hand, "{instances:?}");
+
+        assert_eq!(pool(&r), 0);
+        assert!(!offered(&r, vision), "nothing pays {{2}}{{R}}{{G}}");
+        let mut unfunded = GameRunner::from_state(r.state().clone());
+        cast(&mut unfunded, vision).expect("the Doctor's flashback is announced");
+        let target = Some(TargetRef::Player(P0));
+        let paid = unfunded.act(GameAction::ChooseTarget { target });
+        assert!(paid.is_err(), "the cast is free");
+        fund(&mut r, "RGCC");
+        let hand = r.state().players[0].hand.len();
+        assert_castable(&mut r, vision);
+        settle(&mut r, Some(TargetRef::Player(P0)));
+        assert_eq!(pool(&r), 0, "{{2}}{{R}}{{G}} is paid");
+        assert_eq!(r.state().players[0].hand.len(), hand + 3);
+        assert_eq!(r.state().objects[&vision].zone, Zone::Exile);
+    }
+}
+
+/// CR 118.6a: "without paying its mana cost" may be paid instead.
+#[test]
+fn memory_plunder_casts_a_card_with_no_mana_cost() {
+    let (mut r, ids) = board(&[
+        (P1, VISION, Zone::Graveyard),
+        (P0, "Memory Plunder", Zone::Hand),
+    ]);
+    fund(&mut r, "UUUU");
+    cast(&mut r, ids[1]).expect("Memory Plunder is cast");
+    settle(&mut r, Some(TargetRef::Player(P0)));
+    assert_eq!(r.state().players[0].hand.len(), 3);
+    assert_eq!(r.state().objects[&ids[0]].zone, Zone::Graveyard);
+}

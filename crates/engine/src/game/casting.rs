@@ -2084,11 +2084,11 @@ fn escape_instance_residual_payable(
     .is_some_and(|(_, residual)| residual.is_payable_for_spell(state, player, prepared.object_id))
 }
 
-/// CR 702.180: Check if an object has the Harmonize keyword. Off-zone-aware so a
-/// granted graveyard harmonize (Songcrafter Mage) is recognized, mirroring
-/// `has_flashback_keyword`.
+/// CR 702.180a + CR 118.6: Check if an object has the Harmonize keyword with a
+/// payable cost. Off-zone-aware so a granted graveyard harmonize (Songcrafter
+/// Mage) is recognized.
 fn has_harmonize_keyword(state: &GameState, object_id: ObjectId) -> bool {
-    super::keywords::object_has_effective_keyword_kind(state, object_id, KeywordKind::Harmonize)
+    super::keywords::effective_harmonize_cost(state, object_id).is_some()
 }
 
 /// CR 702.34: Check if an object has the Flashback keyword.
@@ -4936,6 +4936,11 @@ pub(super) fn cast_has_elected_alternative_cost(
 /// mana cost" grant never has this provenance, and a pending next-spell one is
 /// excluded here. Methods with their own alternative cost never elect this
 /// slot (`selected_object_cast_permission_index`).
+///
+/// From a graveyard, a permission (CR 601.2a), retrace (CR 702.81a), jump-start
+/// (CR 702.133a) and aftermath (CR 702.127a) replace no mana cost, so their
+/// casts pay the printed one. Adventure isn't listed: Lindblum, Industrial
+/// Regency has no mana cost, but its Adventure has its own.
 pub(super) fn cast_pays_nonexistent_printed_cost(
     state: &GameState,
     player: PlayerId,
@@ -4944,11 +4949,20 @@ pub(super) fn cast_pays_nonexistent_printed_cost(
     casting_variant: CastingVariant,
     origin: Zone,
 ) -> bool {
-    if casting_permission_index.is_none()
-        && casting_variant == CastingVariant::Normal
-        && matches!(obj.mana_cost, ManaCost::NoCost)
-        && matches!(origin, Zone::Hand | Zone::Command)
-    {
+    let method_pays_printed_cost = match origin {
+        Zone::Hand | Zone::Command => casting_variant == CastingVariant::Normal,
+        Zone::Graveyard => matches!(
+            casting_variant,
+            CastingVariant::Normal
+                | CastingVariant::GraveyardPermission { .. }
+                | CastingVariant::Retrace
+                | CastingVariant::JumpStart
+                | CastingVariant::Aftermath
+        ),
+        Zone::Library | Zone::Battlefield | Zone::Stack | Zone::Exile => false,
+    };
+    let pays_missing_cost = method_pays_printed_cost && matches!(obj.mana_cost, ManaCost::NoCost);
+    if casting_permission_index.is_none() && pays_missing_cost {
         return !unlimited_hand_cast_free_applies(state, player, obj, casting_variant)
             && !next_spell_without_paying_applies(state, player, obj.id, casting_variant);
     }
@@ -4969,11 +4983,17 @@ pub(super) fn cast_pays_nonexistent_printed_cost(
                         ManaCost::NoCost
                     )
             }
-            // A face-based cast, an impulse permission, a non-mana alternative
-            // cost, or an exile mechanic with its own cost: none stores the
-            // normal-cost grant this predicate reads.
+            // CR 701.17d: a paid play permission on a card that was milled
+            // (Ark of Hunger) stays with it in the graveyard.
+            crate::types::ability::CastingPermission::PlayFromExile { .. } => {
+                origin == Zone::Graveyard
+                    && pays_missing_cost
+                    && permission.is_normal_cost_authority_for_rider()
+            }
+            // A face-based cast, a non-mana alternative cost, or an exile
+            // mechanic with its own cost: none stores the normal-cost grant
+            // this predicate reads.
             crate::types::ability::CastingPermission::AdventureCreature
-            | crate::types::ability::CastingPermission::PlayFromExile { .. }
             | crate::types::ability::CastingPermission::ExileWithAltAbilityCost { .. }
             | crate::types::ability::CastingPermission::WarpExile { .. }
             | crate::types::ability::CastingPermission::Plotted { .. }
@@ -11730,7 +11750,7 @@ fn casting_candidates(
 /// CR 113.2c + CR 601.2b: one candidate per distinct keyword instance of an
 /// instance-elected method (each instance is its own alternative cost); every
 /// other method stays one plain candidate. An instance whose cost can't be
-/// read (an unparsed escape with no residual) offers nothing.
+/// paid (CR 118.6) or read (an unparsed escape with no residual) offers nothing.
 fn instance_candidates(
     state: &GameState,
     object_id: ObjectId,
@@ -11742,11 +11762,10 @@ fn instance_candidates(
             |variant| match super::keywords::instance_elected_kind(variant) {
                 Some(kind) => super::keywords::effective_keyword_instances(state, object_id, kind)
                     .into_iter()
-                    .filter(|keyword| match variant {
-                        CastingVariant::Escape => {
-                            super::keywords::escape_data_of(state, object_id, keyword).is_some()
-                        }
-                        _ => true,
+                    .filter(|keyword| {
+                        super::keywords::alternative_cost_instance_is_payable(
+                            state, object_id, keyword,
+                        )
                     })
                     .map(|keyword| CastingCandidate::keyed(variant, keyword))
                     .collect(),
@@ -12561,8 +12580,13 @@ fn prepare_spell_cast_announced_inner(
                 (Some(mana), flashback_mana_cost, flashback_non_mana_cost)
             }
             (CastingVariant::Flashback, Some(keyword)) => {
-                let elected = super::keywords::flashback_cost_of(state, object_id, keyword);
-                let (mana, non_mana) = split_flashback_cost_components(elected.as_ref());
+                let elected = super::keywords::flashback_cost_of(state, object_id, keyword)
+                    .ok_or_else(|| {
+                        EngineError::ActionNotAllowed(
+                            "The announced flashback cost can't be paid".to_string(),
+                        )
+                    })?;
+                let (mana, non_mana) = split_flashback_cost_components(Some(&elected));
                 (escape_cost, mana, non_mana)
             }
             _ => (escape_cost, flashback_mana_cost, flashback_non_mana_cost),
