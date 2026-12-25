@@ -4633,19 +4633,20 @@ pub(crate) fn effective_shard_requirement(
 
 /// CR 107.4f: what is left of `cost` to pay with mana when one or more of the
 /// symbols that life can pay are paid with life, at most `max_life` of them.
-/// Fewest life payments first, each distinct remainder once. Every choice of
-/// symbols is listed, because the sources may make one color and not another.
+/// Each comes with its number of life payments, fewest first, each distinct
+/// remainder once. Every choice of symbols is listed, because the sources may
+/// make one color and not another.
 pub(crate) fn costs_with_symbols_left_to_life(
     cost: &ManaCost,
     life_colors: crate::types::mana::LifePaymentColors,
     max_life: u32,
-) -> Vec<ManaCost> {
+) -> Vec<(u32, ManaCost)> {
     let ManaCost::Cost { shards, generic } = cost else {
         return Vec::new();
     };
-    let mut remainders: Vec<Vec<ManaCostShard>> = Vec::new();
+    let mut remainders = Vec::new();
     let mut previous = vec![shards.clone()];
-    for _ in 0..max_life {
+    for left_to_life in 1..=max_life {
         let mut next: Vec<Vec<ManaCostShard>> = Vec::new();
         for remainder in &previous {
             for (index, shard) in remainder.iter().enumerate() {
@@ -4665,16 +4666,16 @@ pub(crate) fn costs_with_symbols_left_to_life(
         if next.is_empty() {
             break;
         }
-        remainders.extend(next.iter().cloned());
+        remainders.extend(next.iter().map(|shards| {
+            let remainder = ManaCost::Cost {
+                shards: shards.clone(),
+                generic: *generic,
+            };
+            (left_to_life, remainder)
+        }));
         previous = next;
     }
     remainders
-        .into_iter()
-        .map(|shards| ManaCost::Cost {
-            shards,
-            generic: *generic,
-        })
-        .collect()
 }
 
 /// Inverse of `From<ManaColor> for ManaType` — `Colorless` has no `ManaColor`
@@ -9873,19 +9874,19 @@ mod tests {
         };
         let printed = cost(&[PhyrexianBlue, PhyrexianBlack, PhyrexianBlack, Black]);
         let none = crate::types::mana::LifePaymentColors::EMPTY;
-        let one = vec![
-            cost(&[PhyrexianBlack, PhyrexianBlack, Black]),
-            cost(&[PhyrexianBlue, PhyrexianBlack, Black]),
+        let one = [
+            (1, cost(&[PhyrexianBlack, PhyrexianBlack, Black])),
+            (1, cost(&[PhyrexianBlue, PhyrexianBlack, Black])),
         ];
         assert_eq!(costs_with_symbols_left_to_life(&printed, none, 1), one);
         let all = costs_with_symbols_left_to_life(&printed, none, 9);
-        assert_eq!(all[..2], one[..]);
+        assert_eq!(all[..2], one);
         assert_eq!(
             all[2..],
             [
-                cost(&[PhyrexianBlack, Black]),
-                cost(&[PhyrexianBlue, Black]),
-                cost(&[Black]),
+                (2, cost(&[PhyrexianBlack, Black])),
+                (2, cost(&[PhyrexianBlue, Black])),
+                (3, cost(&[Black])),
             ]
         );
         assert!(costs_with_symbols_left_to_life(&printed, none, 0).is_empty());
@@ -9893,7 +9894,7 @@ mod tests {
         let krrik = [crate::types::mana::ManaColor::Black].into_iter().collect();
         assert_eq!(
             costs_with_symbols_left_to_life(&cost(&[Black]), krrik, 1),
-            [cost(&[])]
+            [(1, cost(&[]))]
         );
         assert!(costs_with_symbols_left_to_life(&cost(&[Black]), none, 1).is_empty());
     }

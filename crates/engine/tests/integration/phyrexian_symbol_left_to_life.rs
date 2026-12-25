@@ -13,6 +13,7 @@ use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::actions::GameAction;
 use engine::types::game_state::{ShardChoice, WaitingFor};
 use engine::types::identifiers::ObjectId;
+use engine::types::mana::{ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
 use engine::types::TargetRef;
@@ -116,6 +117,8 @@ fn metamorph_is_cast_with_life_beside_a_filter_source() {
         &["Sol Ring", "Unknown Shores"],
         // The same ability on an artifact.
         &["Mana Crypt", "Prismatic Lens"],
+        // {2} for the color: Crypt and Wastes make exactly {3}.
+        &["Mana Crypt", "Wastes", "Celestial Prism"],
         // No filter source: offered before as well.
         &["Mana Crypt", "Wastes"],
     ] {
@@ -143,6 +146,8 @@ fn dismember_leaves_only_as_many_symbols_to_life_as_needed() {
         (&["Prismatic Lens", "Swamp"], [PayMana, PayLife], 2),
         (&["Prismatic Lens", "Swamp"], [PayLife, PayLife], 4),
         (&["Unknown Shores", "Swamp"], [PayMana, PayLife], 2),
+        // One mana of the Ring goes through the Lens, the other pays {1}.
+        (&["Sol Ring", "Prismatic Lens"], [PayMana, PayLife], 2),
     ] {
         let mut board = board("Dismember", permanents, 20);
         assert_eq!(board.cast(&choices), life, "{permanents:?}");
@@ -159,6 +164,13 @@ fn krrik_lets_life_pay_black_symbols_beside_a_filter_source() {
         20,
     );
     assert_eq!(board.cast(&[PayLife, PayLife]), 4);
+    // The Ring pays {1} and, through Unknown Shores, one {B}.
+    let mut board = self::board(
+        "Phyrexian Arena",
+        &["K'rrik, Son of Yawgmoth", "Sol Ring", "Unknown Shores"],
+        20,
+    );
+    assert_eq!(board.cast(&[PayMana, PayLife]), 2);
 }
 
 #[test]
@@ -179,4 +191,23 @@ fn life_that_cannot_be_paid_does_not_make_the_spell_payable() {
         .is_none());
     // Two life payments need 4 life (CR 119.4 for each).
     assert!(board("Dismember", &["Prismatic Lens"], 3).offer().is_none());
+}
+
+#[test]
+fn life_the_source_costs_does_not_pay_for_symbols() {
+    // Ancient Tomb deals 2 damage. At 5 life, 3 are left: enough for one {B/P},
+    // so the other needs the Lens, and Tomb's second mana pays {1}.
+    let mut board = board("Dismember", &["Ancient Tomb", "Prismatic Lens"], 5);
+    assert_eq!(board.cast(&[PayMana, PayLife]), 4);
+}
+
+#[test]
+fn floating_mana_goes_through_the_filter_source() {
+    let mut board = board("Dismember", &["Prismatic Lens"], 20);
+    let source = board.creature;
+    let colorless = ManaUnit::new(ManaType::Colorless, source, false, vec![]);
+    let pool = &mut board.runner.state_mut().players[0].mana_pool;
+    pool.add(colorless.clone());
+    pool.add(colorless);
+    assert_eq!(board.cast(&[PayMana, PayLife]), 2);
 }

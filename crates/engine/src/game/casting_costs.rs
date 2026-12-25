@@ -22998,8 +22998,114 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// CR 107.4f + CR 601.2g: taps for `cost`, leaving to life the symbols whose mana
+/// would leave the rest of the cost unpaid. A source spent on such a symbol, or on
+/// the activation cost of the ability that makes its color, is missing elsewhere.
+///
+/// Every choice of symbols is tried on a clone, fewest life payments first, and
+/// is taken only when the resulting pool pays the whole cost with less life than
+/// tapping for every symbol does.
 #[allow(clippy::too_many_arguments)]
 fn auto_tap_mana_sources_inner(
+    state: &mut GameState,
+    player: PlayerId,
+    cost: &crate::types::mana::ManaCost,
+    events: &mut Vec<GameEvent>,
+    deprioritize_source: Option<ObjectId>,
+    excluded_sources: &HashSet<ObjectId>,
+    excluded_penalty: Option<mana_sources::ManaSourcePenalty>,
+    payment_context: Option<&PaymentContext<'_>>,
+    sub_cost_demand: Option<&crate::game::mana_payment::ColorDemand>,
+    source_cache: Option<&AutoTapSourceCache>,
+    resume: Option<&crate::types::game_state::ManaAbilityResume>,
+    parent: Option<&ManaAbilityCostParent>,
+    row_policy: AutoTapRowPolicy,
+) {
+    let tap = |state: &mut GameState,
+               cost: &crate::types::mana::ManaCost,
+               events: &mut Vec<GameEvent>| {
+        auto_tap_mana_sources_for_cost(
+            state,
+            player,
+            cost,
+            events,
+            deprioritize_source,
+            excluded_sources,
+            excluded_penalty,
+            payment_context,
+            sub_cost_demand,
+            source_cache,
+            resume,
+            parent,
+            row_policy,
+        );
+    };
+    // The cost of a mana ability inside a payment belongs to that payment's plan.
+    if state.active_auto_tap_row_policy.is_some() {
+        return tap(state, cost, events);
+    }
+    let life_colors = super::static_abilities::player_life_payment_colors(state, player);
+    if !mana_payment::cost_has_life_payable_shard(cost, life_colors) {
+        return tap(state, cost, events);
+    }
+    let spell_meta =
+        deprioritize_source.and_then(|sid| super::casting::build_spell_meta(state, player, sid));
+    let spell_ctx = spell_meta.as_ref().map(PaymentContext::Spell);
+    let effective_ctx = payment_context.or(spell_ctx.as_ref());
+    let mana_spend_permission = super::casting::player_mana_spend_permission_for_payment(
+        state,
+        player,
+        deprioritize_source,
+        effective_ctx,
+    );
+    let permissions = |state: &GameState| {
+        super::static_abilities::build_cost_permission_context_for_payment(
+            state,
+            player,
+            mana_spend_permission,
+            effective_ctx,
+        )
+    };
+    let before = permissions(state);
+    // The fewest life payments with which the pool pays `cost` after tapping for
+    // `tapped_for`. Life the sources cost (Ancient Tomb) is gone by then; life they
+    // gain is not counted.
+    let life_payments = |tapped_for: &crate::types::mana::ManaCost| {
+        let mut probe = state.clone();
+        tap(&mut probe, tapped_for, &mut Vec::new());
+        let max_life = permissions(&probe).max_life.min(before.max_life);
+        let pool = &probe.players.iter().find(|p| p.id == player)?.mana_pool;
+        (0..=max_life.min(cost.mana_value())).find(|&max_life| {
+            mana_payment::can_pay_for_spell(
+                pool,
+                cost,
+                effective_ctx,
+                crate::types::mana::CostPermissionContext { max_life, ..before },
+            )
+        })
+    };
+    let mut fewest = life_payments(cost);
+    let mut chosen = None;
+    if fewest != Some(0) {
+        for (left_to_life, remainder) in
+            mana_payment::costs_with_symbols_left_to_life(cost, life_colors, before.max_life)
+        {
+            if fewest.is_some_and(|fewest| left_to_life >= fewest) {
+                break;
+            }
+            let payments = life_payments(&remainder);
+            if payments.is_some_and(|payments| fewest.is_none_or(|fewest| payments < fewest)) {
+                fewest = payments;
+                chosen = Some(remainder);
+            }
+        }
+    }
+    tap(state, chosen.as_ref().unwrap_or(cost), events);
+}
+
+/// Plans and activates the sources for `cost`, with mana for every symbol of it.
+#[allow(clippy::too_many_arguments)]
+fn auto_tap_mana_sources_for_cost(
     state: &mut GameState,
     player: PlayerId,
     cost: &crate::types::mana::ManaCost,
@@ -23237,7 +23343,15 @@ fn auto_tap_mana_sources_inner(
     // The row policy is decided once for the whole payment and inherited by every
     // nested mana sub-cost payment, so sibling sub-costs are funded under the plan
     // that was verified for them together.
-    let mut chosen = residual_plans
+    let (
+        AutoTapPlan {
+            mut to_tap,
+            used_sources,
+            activation_order,
+            ..
+        },
+        nested_row_policy,
+    ) = residual_plans
         .into_inner()
         .into_iter()
         .find(|(chosen, _)| *chosen == residual)
@@ -23279,72 +23393,6 @@ fn auto_tap_mana_sources_inner(
             });
             plan
         });
-    // CR 107.4f: a source spent on a symbol that life could pay (or on the
-    // activation cost of the ability that makes its color) can leave the rest of
-    // the cost short. Plan again with such symbols left to life, preferring a plan
-    // whose own mana sub-costs are proven payable.
-    if !chosen.0.covers_cost {
-        let permissions = super::static_abilities::build_cost_permission_context_for_payment(
-            state,
-            player,
-            mana_spend_permission,
-            effective_ctx,
-        );
-        let mut covering = None;
-        for remainder in mana_payment::costs_with_symbols_left_to_life(
-            &residual,
-            permissions.life_colors,
-            permissions.max_life,
-        ) {
-            let Some(requirements) = AutoTapRequirements::new(&remainder, mana_spend_permission)
-            else {
-                continue;
-            };
-            let plan = choose_auto_tap_plan(
-                state,
-                &snapshot.mana_trigger_sources,
-                available,
-                &requirements,
-                effective_ctx,
-                row_policy,
-                floating_mana,
-                output_projection,
-            );
-            if !plan.0.covers_cost {
-                continue;
-            }
-            let sub_costs_payable = !plan
-                .0
-                .to_tap
-                .iter()
-                .any(|option| mana_source_has_mana_sub_cost(state, option))
-                || planned_mana_sub_costs_fundable(
-                    state,
-                    &snapshot.mana_trigger_sources,
-                    available,
-                    &plan.0,
-                    &mut plan.0.used_sources.clone(),
-                    floating_mana,
-                    plan.1,
-                    output_projection,
-                );
-            if sub_costs_payable {
-                covering = Some(plan);
-                break;
-            }
-            covering.get_or_insert(plan);
-        }
-        chosen = covering.unwrap_or(chosen);
-    }
-    let (
-        AutoTapPlan {
-            mut to_tap,
-            used_sources,
-            activation_order,
-            ..
-        },
-        nested_row_policy,
-    ) = chosen;
 
     // Phase 3: activate each selected mana source.
     //
@@ -23508,7 +23556,7 @@ fn auto_tap_mana_sources_inner(
                         &prepared_parent.pending,
                     );
                     let activation_ctx = activation_context.as_payment_context();
-                    auto_tap_mana_sources_inner(
+                    auto_tap_mana_sources_for_cost(
                         state,
                         player,
                         sub_cost,
@@ -23687,7 +23735,7 @@ fn auto_tap_mana_sources_inner(
                 .union(&completed_sources)
                 .copied()
                 .collect();
-            auto_tap_mana_sources_inner(
+            auto_tap_mana_sources_for_cost(
                 state,
                 player,
                 cost,
