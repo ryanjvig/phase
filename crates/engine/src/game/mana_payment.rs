@@ -4633,9 +4633,8 @@ pub(crate) fn effective_shard_requirement(
 
 /// CR 107.4f: what is left of `cost` to pay with mana when one or more of the
 /// symbols that life can pay are paid with life, at most `max_life` of them.
-/// Each comes with its number of life payments, fewest first, each distinct
-/// remainder once. Every choice of symbols is listed, because the sources may
-/// make one color and not another.
+/// Each comes with its number of life payments, fewest first. Every choice of
+/// symbols is listed, because the sources may make one color and not another.
 pub(crate) fn costs_with_symbols_left_to_life(
     cost: &ManaCost,
     life_colors: crate::types::mana::LifePaymentColors,

@@ -4172,6 +4172,15 @@ pub(crate) fn pending_phyrexian_route_is_payable_for(
         .as_ref()
         .map(|cost| ability_mana_payment_excluded_sources(cost, spell_object))
         .unwrap_or_default();
+    let excluded_sources = excluded_sources_after_phyrexian_choices(
+        state,
+        player,
+        spell_object,
+        &tap_cost,
+        choices,
+        payment_context.as_ref(),
+        &excluded_sources,
+    );
     let mut preview = state.clone();
     let mut preview_events = Vec::new();
     super::casting_costs::auto_tap_mana_sources_with_context_excluding(
@@ -32382,6 +32391,42 @@ fn auto_tap_and_pay_cost(
     )
 }
 
+/// CR 107.4f + CR 601.2g: the sources not to tap once the player has chosen which
+/// symbols life pays. The offer may have shown the rest payable only without the
+/// sacrificial sources; if tapping all sources doesn't pay it, they are left out.
+fn excluded_sources_after_phyrexian_choices(
+    state: &GameState,
+    player: PlayerId,
+    source_id: ObjectId,
+    tap_cost: &ManaCost,
+    choices: &[crate::types::game_state::ShardChoice],
+    payment_context: Option<&PaymentContext<'_>>,
+    excluded_sources: &HashSet<ObjectId>,
+) -> HashSet<ObjectId> {
+    let pays_without = |excluded: &HashSet<ObjectId>| {
+        cost_is_payable_tapping_for_every_symbol(
+            state,
+            player,
+            Some(source_id),
+            tap_cost,
+            excluded,
+            payment_context,
+        )
+    };
+    if !choices.contains(&crate::types::game_state::ShardChoice::PayLife)
+        || pays_without(excluded_sources)
+    {
+        return excluded_sources.clone();
+    }
+    let without_sacrifice =
+        casting_costs::excluding_sacrificial_sources(state, player, excluded_sources);
+    if pays_without(&without_sacrifice) {
+        without_sacrifice
+    } else {
+        excluded_sources.clone()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn auto_tap_and_pay_cost_excluding(
     state: &mut GameState,
@@ -32423,6 +32468,15 @@ fn auto_tap_and_pay_cost_excluding(
             .probe_held_cards
             .push(source_id);
     }
+    let excluded_sources = &excluded_sources_after_phyrexian_choices(
+        state,
+        player,
+        source_id,
+        &tap_cost,
+        phyrexian_choices.unwrap_or_default(),
+        ctx,
+        excluded_sources,
+    );
     super::casting_costs::auto_tap_mana_sources_with_context_excluding_and_resume(
         state,
         player,

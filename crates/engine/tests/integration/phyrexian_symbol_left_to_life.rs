@@ -123,6 +123,11 @@ impl Board {
     /// The least life with which the offered cast can be completed, over every
     /// answer to every prompt; `None` when no answers complete it.
     fn least_life(&self) -> Option<i32> {
+        self.least_life_with(|_| true)
+    }
+
+    /// `least_life` over the answers that `allowed` lets through.
+    fn least_life_with(&self, allowed: impl Fn(&GameAction) -> bool) -> Option<i32> {
         let mut least = None;
         let offer = self.offer().expect("the spell is offered");
         let mut open = vec![(self.runner.state().clone(), offer)];
@@ -136,6 +141,7 @@ impl Board {
                     legal_actions(runner.state())
                         .into_iter()
                         .filter(|action| !matches!(action, GameAction::CancelCast))
+                        .filter(&allowed)
                         .map(|action| (runner.state().clone(), action)),
                 );
             } else if runner.state().objects[&self.spell].zone == Zone::Stack {
@@ -369,8 +375,8 @@ fn a_manual_or_sacrificial_payment_keeps_its_smaller_life_cost() {
 #[test]
 fn an_offered_spell_can_be_completed() {
     // One colored symbol is left to life while the sources make another, or while a
-    // sacrificial source is needed. Either there is no offer or it can be paid.
-    for (spell, permanents) in [
+    // sacrificial source is needed. `None`: no offer. An offer can be paid.
+    for (spell, permanents, life) in [
         (
             "Act of Aggression",
             &[
@@ -379,6 +385,7 @@ fn an_offered_spell_can_be_completed() {
                 "Dimir Aqueduct",
                 "Celestial Prism",
             ][..],
+            None,
         ),
         (
             "Norn's Annex",
@@ -389,20 +396,24 @@ fn an_offered_spell_can_be_completed() {
                 "Izzet Signet",
                 "Izzet Signet",
             ],
+            Some(4),
         ),
         (
             "Tamiyo, Compleated Sage",
             &["Forest", "Wastes", "Unknown Shores", "Lotus Petal"],
+            None,
         ),
         (
             "Tamiyo, Compleated Sage",
             &["Forest", "Island", "Wastes", "Unknown Shores"],
+            Some(2),
         ),
     ] {
         let board = board(spell, permanents, 20);
-        if board.offer().is_some() {
-            assert!(board.least_life().is_some(), "{spell}: {permanents:?}");
-        }
+        let paid = board
+            .offer()
+            .map(|_| board.least_life().expect("an offer can be completed"));
+        assert_eq!(paid, life, "{spell}: {permanents:?}");
     }
 }
 
@@ -510,4 +521,22 @@ fn a_mana_source_that_costs_black_itself_ends_the_search() {
     // Dismember: {1} from the Wastes and 4 life. The search runs again at 1 life.
     let board = board("Dismember", &[krrik, "Blood Celebrant", "Wastes"], 5);
     assert_eq!(board.least_life(), Some(4));
+}
+
+#[test]
+fn a_choice_of_life_is_paid_from_the_sources_of_the_offer() {
+    // Phyrexian Arena is {1}{B}{B}: {1} from the Mountain and 4 life for K'rrik. Transmogrant
+    // Altar ("{B}, {T}, Sacrifice a creature: Add {C}{C}{C}.") must not be taken for the {1}
+    // once the life is chosen.
+    let krrik = "K'rrik, Son of Yawgmoth";
+    let permanents = [krrik, "Transmogrant Altar", "Mountain"];
+    let arena = board("Phyrexian Arena", &permanents, 20);
+    assert_eq!(arena.least_life(), Some(4));
+    // The same for Exsanguinate ({X}{B}{B}) with X = 1.
+    let exsanguinate = board("Exsanguinate", &permanents, 20);
+    let x_is_one = |action: &GameAction| match action {
+        GameAction::ChooseX { value } => *value == 1,
+        _ => true,
+    };
+    assert_eq!(exsanguinate.least_life_with(x_is_one), Some(4));
 }

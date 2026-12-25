@@ -23087,7 +23087,7 @@ fn auto_tap_mana_sources_inner(
 
 /// `excluded_sources` and every source that makes mana only by a sacrifice. An
 /// excluded source does not pay the activation cost of another one either.
-fn excluding_sacrificial_sources(
+pub(super) fn excluding_sacrificial_sources(
     state: &GameState,
     player: PlayerId,
     excluded_sources: &HashSet<ObjectId>,
