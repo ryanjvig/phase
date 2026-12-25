@@ -405,3 +405,89 @@ fn an_offered_spell_can_be_completed() {
         }
     }
 }
+
+#[test]
+fn a_chosen_x_keeps_the_manual_route_with_less_life() {
+    // Exsanguinate is {X}{B}{B}, and K'rrik lets life pay each {B}. Both boards make one
+    // {B} for 2 life, not 4: a Sol Ring through Celestial Prism ("{2}, {T}"), or
+    // Springleaf Drum, which taps K'rrik and is never tapped automatically. The route is
+    // asked for right after X is chosen.
+    let krrik = "K'rrik, Son of Yawgmoth";
+    for (permanents, x) in [
+        (&[krrik, "Celestial Prism", "Sol Ring", "Sol Ring"][..], 2),
+        (
+            &[
+                krrik,
+                "Plains",
+                "Prismatic Lens",
+                "Springleaf Drum",
+                "Wastes",
+            ],
+            3,
+        ),
+    ] {
+        let mut board = board("Exsanguinate", permanents, 20);
+        let offer = board.offer().expect("the spell is offered");
+        let waiting = board.runner.act(offer).expect("legal").waiting_for;
+        assert!(
+            matches!(waiting, WaitingFor::ChooseXValue { .. }),
+            "{waiting:?}"
+        );
+        let waiting = board
+            .runner
+            .act(GameAction::ChooseX { value: x })
+            .expect("payable")
+            .waiting_for;
+        assert!(
+            matches!(waiting, WaitingFor::ManaPayment { player: P0, .. }),
+            "{permanents:?}: {waiting:?}"
+        );
+    }
+}
+
+#[test]
+fn a_modal_spell_beside_a_filter_source_can_choose_its_modes() {
+    // Abrade is {1}{R}: one Wastes pays Unknown Shores for {R}, the other pays {1}.
+    // Its two single-target modes are legal, so both must be payable once announced.
+    let mut board = board_with(
+        "Abrade",
+        &["Wastes", "Wastes", "Unknown Shores"],
+        &[(P1, "Sol Ring", Zone::Battlefield)],
+        20,
+    );
+    let offer = board.offer().expect("the spell is offered");
+    let waiting = board.runner.act(offer).expect("legal").waiting_for;
+    assert!(
+        matches!(waiting, WaitingFor::ModeChoice { .. }),
+        "{waiting:?}"
+    );
+    let modes = legal_actions(board.runner.state())
+        .into_iter()
+        .filter(|action| matches!(action, GameAction::SelectModes { .. }));
+    assert_eq!(modes.count(), 2);
+}
+
+#[test]
+fn the_sacrificial_source_is_chosen_before_symbols_are_left_to_life() {
+    // Norn's Annex is {3}{W/P}{W/P}. The Petal pays one {W/P} and the other three
+    // sources {3}: 2 life. The choice of the Petal comes first, with nothing spent.
+    let permanents = [
+        "Cascading Cataracts",
+        "Izzet Signet",
+        "Lotus Petal",
+        "Unknown Shores",
+    ];
+    let mut board = board("Norn's Annex", &permanents, 20);
+    let offer = board.offer().expect("the spell is offered");
+    let waiting = board.runner.act(offer).expect("legal").waiting_for;
+    assert!(
+        matches!(waiting, WaitingFor::ManaSourceSelection { player: P0, .. }),
+        "{waiting:?}"
+    );
+    let state = board.runner.state();
+    let untapped = state.battlefield.iter().filter(|id| {
+        let object = &state.objects[id];
+        permanents.contains(&object.name.as_str()) && !object.tapped
+    });
+    assert_eq!(untapped.count(), permanents.len());
+}

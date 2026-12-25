@@ -29462,6 +29462,19 @@ pub(super) fn cost_is_payable_tapping_for_every_symbol(
     )
 }
 
+/// CR 601.2g-h: whether the caster can pay `cost` automatically or by a manual route
+/// without leaving symbols to life for the sake of the rest.
+pub(super) fn cost_is_payable_leaving_no_symbol_to_life(
+    state: &GameState,
+    player: PlayerId,
+    source_id: ObjectId,
+    cost: &ManaCost,
+) -> bool {
+    manual_route_step_pays(state, player, source_id, cost)
+        || spell_payment_manual_route(state, player, source_id, cost)
+            == ManualPaymentRoute::Feasible
+}
+
 /// CR 601.2g: the manual route's last step, judged without leaving symbols to life:
 /// the automatic payment does that only where no manual route exists.
 fn manual_route_step_pays(
@@ -30028,25 +30041,23 @@ fn is_costed_tap_mana_selection(state: &GameState, selection: &ManaSourceSelecti
 }
 
 /// CR 601.2g + CR 603.3: Start the cast's mana route in its prospective
-/// payment window so the reducer defers ordinary triggers until priority.
+/// payment window so the reducer defers ordinary triggers until priority. The
+/// route is asked for at every prompt of a cast (modes, targets, the value of X,
+/// assist), and the answer must be the one the payment window will give.
 fn exact_cast_payment_mana_successors(
     mut state: GameState,
     player: PlayerId,
     selection: &ManaSourceSelection,
 ) -> Vec<GameState> {
-    match &state.waiting_for {
-        WaitingFor::TargetSelection { pending_cast, .. } => {
-            if state.pending_cast.is_none() {
-                state.pending_cast = Some(pending_cast.clone());
-            }
+    if !matches!(state.waiting_for, WaitingFor::ManaPayment { .. }) {
+        if state.pending_cast.is_none() {
+            state.pending_cast = state.waiting_for.pending_cast_ref().cloned().map(Box::new);
         }
-        WaitingFor::Priority { .. } => {}
-        _ => return exact_mana_ability_successors(state, player, selection),
+        state.waiting_for = WaitingFor::ManaPayment {
+            player,
+            convoke_mode: None,
+        };
     }
-    state.waiting_for = WaitingFor::ManaPayment {
-        player,
-        convoke_mode: None,
-    };
     exact_mana_ability_successors(state, player, selection)
 }
 
