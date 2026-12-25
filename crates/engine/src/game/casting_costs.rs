@@ -22998,13 +22998,18 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Tapping sources stopped for a player's choice (CR 616.1), before the pool was
+/// complete.
+struct TappingPaused;
+
 /// CR 107.4f + CR 601.2g: taps for `cost`, leaving to life the symbols whose mana
 /// would leave the rest of the cost unpaid. A source spent on such a symbol, or on
 /// the activation cost of the ability that makes its color, is missing elsewhere.
 ///
 /// Every choice of symbols is tried on a clone, fewest life payments first, and
-/// is taken only when the resulting pool pays the whole cost with less life than
-/// tapping for every symbol does.
+/// is taken only when the resulting pool pays the whole cost with fewer symbols
+/// paid with life than tapping for every symbol does. When tapping for every
+/// symbol stops for a player's choice, that payment stands.
 #[allow(clippy::too_many_arguments)]
 fn auto_tap_mana_sources_inner(
     state: &mut GameState,
@@ -23040,7 +23045,8 @@ fn auto_tap_mana_sources_inner(
             row_policy,
         );
     };
-    // The cost of a mana ability inside a payment belongs to that payment's plan.
+    // Inside a payment (the cost of one of its mana abilities, or its resumption
+    // after a player's choice) the plan is already made.
     if state.active_auto_tap_row_policy.is_some() {
         return tap(state, cost, events);
     }
@@ -23067,24 +23073,41 @@ fn auto_tap_mana_sources_inner(
         )
     };
     let before = permissions(state);
-    // The fewest life payments with which the pool pays `cost` after tapping for
-    // `tapped_for`. Life the sources cost (Ancient Tomb) is gone by then; life they
-    // gain is not counted.
-    let life_payments = |tapped_for: &crate::types::mana::ManaCost| {
-        let mut probe = state.clone();
-        tap(&mut probe, tapped_for, &mut Vec::new());
-        let max_life = permissions(&probe).max_life.min(before.max_life);
-        let pool = &probe.players.iter().find(|p| p.id == player)?.mana_pool;
-        (0..=max_life.min(cost.mana_value())).find(|&max_life| {
-            mana_payment::can_pay_for_spell(
-                pool,
-                cost,
-                effective_ctx,
-                crate::types::mana::CostPermissionContext { max_life, ..before },
-            )
-        })
+    let symbols = match cost {
+        crate::types::mana::ManaCost::Cost { shards, .. } => {
+            u32::try_from(shards.len()).unwrap_or(u32::MAX)
+        }
+        _ => 0,
     };
-    let mut fewest = life_payments(cost);
+    // The fewest life payments with which the pool pays `cost` after tapping for
+    // `tapped_for`, or `None` inside when it does not. Life the sources cost
+    // (Ancient Tomb) is gone by then; life they gain is not counted. `Err` when
+    // tapping stopped for a player's choice, so that the pool is not complete.
+    let life_payments =
+        |tapped_for: &crate::types::mana::ManaCost| -> Result<Option<u32>, TappingPaused> {
+            let mut probe = state.clone();
+            tap(&mut probe, tapped_for, &mut Vec::new());
+            if super::casting::mana_ability_cost_payment_is_paused(&probe)
+                || super::triggers::triggered_mana_carrier_owns_interrupted_payment(&probe)
+            {
+                return Err(TappingPaused);
+            }
+            let max_life = permissions(&probe).max_life.min(before.max_life);
+            let Some(payer) = probe.players.iter().find(|p| p.id == player) else {
+                return Ok(None);
+            };
+            Ok((0..=max_life.min(symbols)).find(|&max_life| {
+                mana_payment::can_pay_for_spell(
+                    &payer.mana_pool,
+                    cost,
+                    effective_ctx,
+                    crate::types::mana::CostPermissionContext { max_life, ..before },
+                )
+            }))
+        };
+    let Ok(mut fewest) = life_payments(cost) else {
+        return tap(state, cost, events);
+    };
     let mut chosen = None;
     if fewest != Some(0) {
         for (left_to_life, remainder) in
@@ -23093,7 +23116,9 @@ fn auto_tap_mana_sources_inner(
             if fewest.is_some_and(|fewest| left_to_life >= fewest) {
                 break;
             }
-            let payments = life_payments(&remainder);
+            let Ok(payments) = life_payments(&remainder) else {
+                continue;
+            };
             if payments.is_some_and(|payments| fewest.is_none_or(|fewest| payments < fewest)) {
                 fewest = payments;
                 chosen = Some(remainder);

@@ -11,7 +11,7 @@ use engine::ai_support::legal_actions;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::actions::GameAction;
-use engine::types::game_state::{ShardChoice, WaitingFor};
+use engine::types::game_state::{CastPaymentMode, ShardChoice, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaType, ManaUnit};
 use engine::types::phase::Phase;
@@ -31,11 +31,19 @@ struct Board {
 /// P0's main phase with `permanents` untapped and `spell` in hand; P1 has a
 /// Grizzly Bears to target.
 fn board(spell: &str, permanents: &[&str], life: i32) -> Board {
+    board_against(spell, permanents, &[], life)
+}
+
+/// As [`board`], with `opposing` permanents for P1.
+fn board_against(spell: &str, permanents: &[&str], opposing: &[&str], life: i32) -> Board {
     let db = shared_card_db().expect("the card fixture is committed");
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain).with_life(P0, life);
     for name in permanents {
         scenario.add_real_card(P0, name, Zone::Battlefield, db);
+    }
+    for name in opposing {
+        scenario.add_real_card(P1, name, Zone::Battlefield, db);
     }
     let creature = scenario.add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db);
     let spell = scenario.add_real_card(P0, spell, Zone::Hand, db);
@@ -210,4 +218,49 @@ fn floating_mana_goes_through_the_filter_source() {
     pool.add(colorless.clone());
     pool.add(colorless);
     assert_eq!(board.cast(&[PayMana, PayLife]), 2);
+}
+
+#[test]
+fn a_payment_that_stops_at_a_replacement_choice_keeps_its_plan() {
+    // Lotus Petal pays {U/P}, but two effects would exile it and P0 orders them
+    // (CR 616.1). The mana is only missing until the answer: no life is needed.
+    let mut board = board_against(
+        "Phyrexian Metamorph",
+        &["Wastes", "Wastes", "Wastes", "Lotus Petal"],
+        &["Rest in Peace", "Leyline of the Void"],
+        20,
+    );
+    let cast = GameAction::CastSpell {
+        object_id: board.spell,
+        card_id: board.runner.state().objects[&board.spell].card_id,
+        targets: vec![],
+        payment_mode: CastPaymentMode::Auto,
+    };
+    let waiting = board.runner.act(cast).expect("payable").waiting_for;
+    assert!(
+        matches!(waiting, WaitingFor::ReplacementChoice { player: P0, .. }),
+        "the Petal's sacrifice asks first: {waiting:?}"
+    );
+    let waiting = board
+        .runner
+        .act(GameAction::ChooseReplacement { index: 0 })
+        .expect("either order")
+        .waiting_for;
+    assert!(
+        matches!(waiting, WaitingFor::PhyrexianPayment { player: P0, .. }),
+        "{waiting:?}"
+    );
+    let waiting = board
+        .runner
+        .act(GameAction::SubmitPhyrexianChoices {
+            choices: vec![PayMana],
+        })
+        .expect("the Petal's mana is there")
+        .waiting_for;
+    assert!(
+        matches!(waiting, WaitingFor::Priority { .. }),
+        "{waiting:?}"
+    );
+    assert_eq!(board.runner.state().objects[&board.spell].zone, Zone::Stack);
+    assert_eq!(board.runner.life(P0), 20);
 }
