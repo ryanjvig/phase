@@ -29808,11 +29808,13 @@ pub(crate) enum ManualPaymentRoute {
 /// the Auto payer can't complete on its own. When a route exists the caster
 /// activates those mana abilities at the mana-payment step (CR 117.1d).
 ///
-/// The single authority, read by two consumers: the castability gate
+/// The single authority for the castability gate
 /// ([`can_feasibly_pay_mana_cost_without_x_with_probe`]: auto-tap or
 /// `Feasible`), and the reducer (`casting_costs::pay_and_push_adventure`),
 /// which carries an Auto cast the Auto payer can't finish into
-/// `WaitingFor::ManaPayment` exactly when the route is `Feasible`.
+/// `WaitingFor::ManaPayment` exactly when the route is `Feasible`. The Auto payer
+/// itself reads it before it leaves a symbol to life (CR 107.4f), and so does the
+/// choice of the sacrificial sources to keep: a manual route comes first in both.
 pub(crate) fn spell_payment_manual_route(
     state: &GameState,
     player: PlayerId,
@@ -30463,15 +30465,17 @@ fn feasibly_payable_without_x(
     // paid with only `{T}` activations was castable before this predicate
     // existed and must continue to be castable now.
     if let Some(sid) = source_id {
-        if auto_tap_probe(
-            state,
-            player,
-            sid,
-            cost,
-            probe,
-            paused,
-            casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
-        ) {
+        // The manual route below answers with the probe's memoized filter-land routes.
+        let life_symbols = match capacity_use {
+            super::mana_sources::CapacityUse::Castability => {
+                casting_costs::LifeSymbolPlan::LeaveBesideManualRoute
+            }
+            super::mana_sources::CapacityUse::ReservedOffer
+            | super::mana_sources::CapacityUse::XCeiling => {
+                casting_costs::LifeSymbolPlan::LeaveWhenNeeded
+            }
+        };
+        if auto_tap_probe(state, player, sid, cost, probe, paused, life_symbols) {
             return true;
         }
     }

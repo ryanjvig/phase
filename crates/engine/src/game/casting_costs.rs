@@ -23013,6 +23013,9 @@ pub(super) enum LifeSymbolPlan {
     /// Leave symbols to life where nothing else pays the cost.
     #[default]
     LeaveWhenNeeded,
+    /// As [`Self::LeaveWhenNeeded`], for a verdict that a manual payment route makes
+    /// "payable" too. Its caller asks for that route itself, so the probe doesn't.
+    LeaveBesideManualRoute,
     /// Tap for every symbol, as the manual payment route is judged.
     TapForEvery,
 }
@@ -23055,14 +23058,17 @@ fn auto_tap_mana_sources_inner(
     life_symbols: LifeSymbolPlan,
 ) {
     let remainder = match life_symbols {
-        LifeSymbolPlan::LeaveWhenNeeded => cost_with_needed_symbols_left_to_life(
-            state,
-            player,
-            cost,
-            deprioritize_source,
-            excluded_sources,
-            payment_context,
-        ),
+        LifeSymbolPlan::LeaveWhenNeeded | LifeSymbolPlan::LeaveBesideManualRoute => {
+            cost_with_needed_symbols_left_to_life(
+                state,
+                player,
+                cost,
+                deprioritize_source,
+                excluded_sources,
+                payment_context,
+                life_symbols,
+            )
+        }
         LifeSymbolPlan::TapForEvery => None,
     };
     let Some(remainder) = remainder else {
@@ -23208,7 +23214,8 @@ pub(super) fn pay_with_mana_alone(
 ///
 /// It is a last resort: `None` whenever tapping for every symbol pays, stops for a
 /// player's choice, or the caster of a spell has a manual route, so none of those
-/// payments changes. An activation's manual payment is preferred where it is offered
+/// payments changes (`LifeSymbolPlan::LeaveBesideManualRoute` leaves that last question
+/// to the caller). An activation's manual payment is preferred where it is offered
 /// (`casting::activation_offer_payment_mode`). The remainder with the fewest life
 /// payments whose mana the sources really make is taken. Sacrificial sources are not
 /// used, because their sacrifice is the player's choice.
@@ -23219,6 +23226,7 @@ fn cost_with_needed_symbols_left_to_life(
     source_id: Option<ObjectId>,
     excluded_sources: &HashSet<ObjectId>,
     payment_context: Option<&PaymentContext<'_>>,
+    life_symbols: LifeSymbolPlan,
 ) -> Option<ManaCost> {
     // Inside a payment the cost of a mana ability belongs to that payment's plan.
     // A payment resumed after a player's choice also comes here: it taps for every
@@ -23287,6 +23295,9 @@ fn cost_with_needed_symbols_left_to_life(
             ManaOnlyPayment::Paused | ManaOnlyPayment::Short => false,
         }
     })?;
+    if life_symbols == LifeSymbolPlan::LeaveBesideManualRoute {
+        return Some(remainders.swap_remove(index).1);
+    }
     if let (Some(PaymentContext::Spell(_)), Some(sid)) = (payment_context, source_id) {
         let has_manual_route = super::casting::spell_payment_manual_route(state, player, sid, cost)
             == super::casting::ManualPaymentRoute::Feasible;
@@ -26440,8 +26451,8 @@ pub fn enter_payment_step(
     // proves the real Auto payer can complete the locked obligation.
     // CR 107.4f + CR 605.3a: It must do so without leaving a symbol to life for the
     // sake of the rest. Where it can't, the caster may know a cheaper payment by hand,
-    // so the payment step opens; confirming it leaves the symbols to life unless a manual
-    // route is known.
+    // so the payment step opens; confirming it leaves the symbols to life, for a spell
+    // only if no manual route is known.
     let should_auto_finalize = state.pending_cast.as_ref().is_some_and(|pending| {
         if has_tapped_replicate_reservation(state, pending) {
             return false;

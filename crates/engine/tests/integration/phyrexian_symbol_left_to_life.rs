@@ -1,5 +1,6 @@
-//! A Phyrexian symbol can be paid with 2 life (CR 107.4f), so a spell is payable
-//! when the mana sources cover the rest of its cost.
+//! A Phyrexian symbol can be paid with 2 life (CR 107.4f). Where auto-tap finds no mana
+//! for every symbol, but pays the rest of the cost without a sacrifice, the symbol is
+//! left to life. Payments that auto-tap doesn't find for the rest are still not offered.
 //!
 //! Auto-tap looked for mana for every such symbol first. Beside a source with
 //! "{1}, {T}: Add one mana of any color." it spent mana on the activation cost to
@@ -374,9 +375,9 @@ fn a_manual_or_sacrificial_payment_keeps_its_smaller_life_cost() {
 }
 
 #[test]
-fn an_offered_spell_can_be_completed() {
+fn offers_beside_several_filter_sources_can_be_completed() {
     // One colored symbol is left to life while the sources make another, or while a
-    // sacrificial source is needed. `None`: no offer. An offer can be paid.
+    // sacrificial source is needed. `None`: no offer.
     for (spell, permanents, life) in [
         (
             "Act of Aggression",
@@ -457,6 +458,51 @@ fn a_chosen_x_keeps_the_manual_route_with_less_life() {
             matches!(waiting, WaitingFor::ManaPayment { player: P0, .. }),
             "{permanents:?}: {waiting:?}"
         );
+    }
+}
+
+#[test]
+fn an_ability_is_activated_with_life_beside_a_filter_source() {
+    // Pyretic Prankster, "{3}{B/P}: Transform this creature.": {3} from the colorless
+    // mana, 2 life for {B/P}. CR 119.4: not at 1 life.
+    for sources in [
+        ["Mana Crypt", "Talon Gates of Madara"],
+        ["Sol Ring", "Unknown Shores"],
+    ] {
+        let permanents = ["Pyretic Prankster", sources[0], sources[1]];
+        for life in [20, 1] {
+            let mut board = board("Murder", &permanents, life);
+            let state = board.runner.state();
+            let prankster = state
+                .battlefield
+                .iter()
+                .copied()
+                .find(|id| state.objects[id].name == "Pyretic Prankster")
+                .expect("on the battlefield");
+            let offer = legal_actions(state).into_iter().find(|action| {
+                matches!(action, GameAction::ActivateAbility { source_id, .. } if *source_id == prankster)
+            });
+            if life == 1 {
+                assert!(offer.is_none(), "{sources:?}");
+                continue;
+            }
+            let offer = offer.expect("the ability is offered");
+            let waiting = board.runner.act(offer).expect("legal").waiting_for;
+            assert!(
+                matches!(&waiting, WaitingFor::PhyrexianPayment { player: P0, shards, .. }
+                    if shards.len() == 1),
+                "{waiting:?}"
+            );
+            let choices = vec![PayLife];
+            board
+                .runner
+                .act(GameAction::SubmitPhyrexianChoices { choices })
+                .expect("payable");
+            assert_eq!(board.runner.life(P0), 18, "{sources:?}");
+            assert_eq!(board.runner.state().stack.len(), 1, "{sources:?}");
+            board.runner.advance_until_stack_empty();
+            assert!(board.runner.state().objects[&prankster].transformed);
+        }
     }
 }
 
@@ -751,7 +797,7 @@ fn a_mana_source_that_costs_black_itself_ends_the_search() {
 }
 
 #[test]
-fn a_choice_of_life_is_paid_from_the_sources_of_the_offer() {
+fn a_choice_of_life_leaves_the_altar_out_of_the_payment() {
     // Phyrexian Arena is {1}{B}{B}: {1} from the Mountain and 4 life for K'rrik. Transmogrant
     // Altar ("{B}, {T}, Sacrifice a creature: Add {C}{C}{C}.") must not be taken for the {1}
     // once the life is chosen.
