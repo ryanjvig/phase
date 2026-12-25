@@ -8,10 +8,11 @@
 //! case: three colorless mana and 2 life pay for it.
 
 use engine::ai_support::legal_actions;
+use engine::game::mana_sources::activatable_mana_actions_for_player;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::actions::GameAction;
-use engine::types::game_state::{CastPaymentMode, ShardChoice, WaitingFor};
+use engine::types::game_state::{CastPaymentMode, ShardChoice, ShardOptions, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaType, ManaUnit};
 use engine::types::phase::Phase;
@@ -511,6 +512,119 @@ fn a_chosen_x_of_an_ability_keeps_the_manual_route_with_less_life() {
         matches!(waiting, WaitingFor::ManaPayment { player: P0, .. }),
         "{waiting:?}"
     );
+}
+
+/// The offered suspend of `board`'s card.
+fn suspend_offer(board: &Board) -> GameAction {
+    legal_actions(board.runner.state())
+        .into_iter()
+        .find(|action| {
+            matches!(action, GameAction::ActivateAbility { source_id, .. } if *source_id == board.spell)
+        })
+        .expect("the suspend is offered")
+}
+
+#[test]
+fn a_suspend_payable_by_hand_with_less_life_opens_the_payment_step() {
+    // CR 116.2f + CR 702.62a: mana that only pays by hand, as in
+    // `a_chosen_x_keeps_the_manual_route_with_less_life`: Lazotep Quarry makes {G}, and
+    // Verdant Eidolon turns it into {B}{B}{B}.
+    let krrik = "K'rrik, Son of Yawgmoth";
+    // Living End, "Suspend 3—{2}{B}{B}": automatic payment would take 4 life.
+    let living_end = board(
+        "Living End",
+        &[krrik, "Lazotep Quarry", "Verdant Eidolon", "Wastes"],
+        20,
+    );
+    let offer = suspend_offer(&living_end);
+    assert!(
+        matches!(
+            offer,
+            GameAction::ActivateAbility {
+                payment_mode: CastPaymentMode::Manual,
+                ..
+            }
+        ),
+        "{offer:?}"
+    );
+    // Roiling Horror, "Suspend X—{X}{B}{B}{B}".
+    let mut horror = board(
+        "Roiling Horror",
+        &[
+            krrik,
+            "Grizzly Bears",
+            "Lazotep Quarry",
+            "Verdant Eidolon",
+            "Wastes",
+            "Wastes",
+        ],
+        20,
+    );
+    let offer = suspend_offer(&horror);
+    let waiting = horror.runner.act(offer).expect("legal").waiting_for;
+    assert!(
+        matches!(waiting, WaitingFor::ChooseXValue { .. }),
+        "{waiting:?}"
+    );
+    let waiting = horror
+        .runner
+        .act(GameAction::ChooseX { value: 3 })
+        .expect("payable")
+        .waiting_for;
+    assert!(
+        matches!(waiting, WaitingFor::ManaPayment { player: P0, .. }),
+        "{waiting:?}"
+    );
+}
+
+#[test]
+fn a_manual_suspend_offers_only_the_mana_in_the_pool() {
+    // Suspended Sentence, "Suspend 3—{1}{B}". The player taps the Wastes and confirms.
+    // A manual suspend taps nothing more, so the untapped Swamp can't pay the {B}.
+    let mut board = board(
+        "Suspended Sentence",
+        &["K'rrik, Son of Yawgmoth", "Wastes", "Swamp"],
+        20,
+    );
+    let mut offer = suspend_offer(&board);
+    if let GameAction::ActivateAbility { payment_mode, .. } = &mut offer {
+        *payment_mode = CastPaymentMode::Manual;
+    }
+    let waiting = board.runner.act(offer).expect("legal").waiting_for;
+    assert!(
+        matches!(waiting, WaitingFor::ManaPayment { player: P0, .. }),
+        "{waiting:?}"
+    );
+    let state = board.runner.state();
+    let tap = activatable_mana_actions_for_player(state, P0)
+        .into_iter()
+        .find(|action| match action {
+            GameAction::TapLandForMana { selection, .. }
+            | GameAction::ActivateManaSource { selection } => {
+                state.objects[&selection.source.object_id].name == "Wastes"
+            }
+            _ => false,
+        })
+        .expect("the Wastes can be tapped");
+    board.runner.act(tap).expect("the Wastes add {C}");
+    let waiting = board
+        .runner
+        .act(GameAction::PassPriority)
+        .expect("life pays the rest")
+        .waiting_for;
+    let WaitingFor::PhyrexianPayment { shards, .. } = waiting else {
+        panic!("{waiting:?}");
+    };
+    assert_eq!(shards.len(), 1);
+    assert_eq!(shards[0].options, ShardOptions::LifeOnly);
+    board
+        .runner
+        .act(GameAction::SubmitPhyrexianChoices {
+            choices: vec![PayLife],
+        })
+        .expect("2 life for {B}");
+    assert_eq!(board.runner.life(P0), 18);
+    assert_eq!(board.runner.state().objects[&board.spell].zone, Zone::Exile);
 }
 
 #[test]

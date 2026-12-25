@@ -27695,10 +27695,11 @@ pub(super) fn maybe_pause_for_phyrexian_choice(
     // choice waste the source even though no mana was required.
     let mut preview = state.clone();
     let mut preview_events = Vec::new();
-    if state.pending_cast.as_deref().is_some_and(|pending| {
+    let pays_from_pool_only = state.pending_cast.as_deref().is_some_and(|pending| {
         super::casting::activation_pays_mana_manually(pending)
             && super::casting::pending_suspend(pending, player).is_some()
-    }) {
+    });
+    if pays_from_pool_only {
         // A manual Suspend confirmation may spend the pool the player assembled.
     } else if payment_context.is_none() && excluded_sources.is_empty() {
         auto_tap_mana_sources_with_context_and_resume(
@@ -27791,7 +27792,9 @@ pub(super) fn maybe_pause_for_phyrexian_choice(
     if !payable {
         return None;
     }
-    offer_mana_where_a_route_pays_it(state, player, source_id, cost, permissions, &mut shards);
+    if !pays_from_pool_only {
+        offer_mana_where_a_route_pays_it(state, player, source_id, cost, permissions, &mut shards);
+    }
 
     // CR 107.4f + CR 601.2h: Pause whenever any shard would deduct life — either
     // because the player explicitly chooses (`ManaOrLife`) or because life is the
