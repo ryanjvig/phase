@@ -119,6 +119,32 @@ impl Board {
         );
         before - self.runner.life(P0)
     }
+
+    /// The least life with which the offered cast can be completed, over every
+    /// answer to every prompt; `None` when no answers complete it.
+    fn least_life(&self) -> Option<i32> {
+        let mut least = None;
+        let offer = self.offer().expect("the spell is offered");
+        let mut open = vec![(self.runner.state().clone(), offer)];
+        while let Some((state, action)) = open.pop() {
+            let mut runner = GameRunner::from_state(state);
+            if runner.act(action).is_err() {
+                continue;
+            }
+            if !matches!(runner.state().waiting_for, WaitingFor::Priority { .. }) {
+                open.extend(
+                    legal_actions(runner.state())
+                        .into_iter()
+                        .filter(|action| !matches!(action, GameAction::CancelCast))
+                        .map(|action| (runner.state().clone(), action)),
+                );
+            } else if runner.state().objects[&self.spell].zone == Zone::Stack {
+                let paid = self.runner.life(P0) - runner.life(P0);
+                least = Some(least.map_or(paid, |least: i32| least.min(paid)));
+            }
+        }
+        least
+    }
 }
 
 #[test]
@@ -305,4 +331,77 @@ fn mana_that_high_tide_adds_after_the_taps_counts() {
         .filter(|id| state.objects[id].tapped);
     assert_eq!(tapped.count(), 1, "one Island paid for it");
     assert_eq!(board.cast(&[PayMana]), 0);
+}
+
+#[test]
+fn a_manual_or_sacrificial_payment_keeps_its_smaller_life_cost() {
+    // Birds of Paradise makes the {U} and the Wastes the {3}; Krark-Clan Ironworks
+    // ("Sacrifice an artifact: Add {C}{C}.") makes mana for the filter source.
+    // Both need the player, so the payment may not settle for life by itself.
+    for (spell, permanents, life) in [
+        (
+            "Phyrexian Metamorph",
+            &[
+                "Wastes",
+                "Wastes",
+                "Wastes",
+                "Birds of Paradise",
+                "Celestial Prism",
+            ][..],
+            0,
+        ),
+        (
+            "Phyrexian Metamorph",
+            &[
+                "Mana Crypt",
+                "Talon Gates of Madara",
+                "Krark-Clan Ironworks",
+            ],
+            0,
+        ),
+        ("Dismember", &["Prismatic Lens", "Krark-Clan Ironworks"], 2),
+    ] {
+        let board = board(spell, permanents, 20);
+        assert_eq!(board.least_life(), Some(life), "{spell}: {permanents:?}");
+    }
+}
+
+#[test]
+fn an_offered_spell_can_be_completed() {
+    // One colored symbol is left to life while the sources make another, or while a
+    // sacrificial source is needed. Either there is no offer or it can be paid.
+    for (spell, permanents) in [
+        (
+            "Act of Aggression",
+            &[
+                "Talon Gates of Madara",
+                "Unknown Shores",
+                "Dimir Aqueduct",
+                "Celestial Prism",
+            ][..],
+        ),
+        (
+            "Norn's Annex",
+            &[
+                "Celestial Prism",
+                "Wastes",
+                "Unknown Shores",
+                "Izzet Signet",
+                "Izzet Signet",
+            ],
+        ),
+        (
+            "Tamiyo, Compleated Sage",
+            &["Forest", "Wastes", "Unknown Shores", "Lotus Petal"],
+        ),
+        (
+            "Tamiyo, Compleated Sage",
+            &["Forest", "Island", "Wastes", "Unknown Shores"],
+        ),
+    ] {
+        let board = board(spell, permanents, 20);
+        if board.offer().is_some() {
+            assert!(board.least_life().is_some(), "{spell}: {permanents:?}");
+        }
+    }
 }

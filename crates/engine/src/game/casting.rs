@@ -28630,6 +28630,7 @@ struct AutoTapProbeOptions<'a> {
     /// fails.
     paused: PausedManaPayment,
     phyrexian_life_budget: ProbeLifeBudget,
+    life_symbols: casting_costs::LifeSymbolPlan,
 }
 
 /// CR 107.4f + CR 119.4: the life total an auto-tap probe's Phyrexian life
@@ -28671,6 +28672,7 @@ fn can_pay_mana_cost_after_auto_tap_with_context_and_cache(
         ctx,
         excluded_sources,
         options.source_cache,
+        options.life_symbols,
     );
 
     // CR 601.2g + CR 605.3b + CR 616.1: A costed mana source may stop the
@@ -29434,6 +29436,52 @@ pub fn can_pay_cost_after_auto_tap_with_probe(
     )
 }
 
+/// CR 107.4f + CR 601.2g: whether the automatic payment pays `cost` when it taps
+/// for every symbol, leaving none to life for the sake of the rest.
+pub(super) fn cost_is_payable_tapping_for_every_symbol(
+    state: &GameState,
+    player: PlayerId,
+    source_id: Option<ObjectId>,
+    cost: &ManaCost,
+    excluded_sources: &HashSet<ObjectId>,
+    payment_context: Option<&PaymentContext<'_>>,
+) -> bool {
+    let mut simulated = state.clone();
+    super::layers::flush_layers(&mut simulated);
+    can_pay_mana_cost_after_auto_tap_with_context_and_cache(
+        &mut simulated,
+        player,
+        source_id,
+        cost,
+        payment_context,
+        excluded_sources,
+        AutoTapProbeOptions {
+            life_symbols: casting_costs::LifeSymbolPlan::TapForEvery,
+            ..Default::default()
+        },
+    )
+}
+
+/// CR 601.2g: the manual route's last step, judged without leaving symbols to life:
+/// the automatic payment does that only where no manual route exists.
+fn manual_route_step_pays(
+    state: &GameState,
+    player: PlayerId,
+    source_id: ObjectId,
+    cost: &ManaCost,
+) -> bool {
+    let spell_meta = build_spell_meta(state, player, source_id);
+    let spell_ctx = spell_meta.as_ref().map(PaymentContext::Spell);
+    cost_is_payable_tapping_for_every_symbol(
+        state,
+        player,
+        Some(source_id),
+        cost,
+        &HashSet::new(),
+        spell_ctx.as_ref(),
+    )
+}
+
 fn auto_tap_probe(
     state: &GameState,
     player: PlayerId,
@@ -29466,6 +29514,7 @@ fn auto_tap_probe(
             explicit_tap_payment_mode: None,
             paused,
             phyrexian_life_budget: ProbeLifeBudget::AfterAutoTap,
+            life_symbols: casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
         },
     )
 }
@@ -29500,6 +29549,7 @@ pub(crate) fn can_pay_pending_cast_after_auto_tap_in_scratch(
             // The pending cast owns a typed continuation for the choice.
             paused: PausedManaPayment::Resumable,
             phyrexian_life_budget: ProbeLifeBudget::AfterAutoTap,
+            life_symbols: casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
         },
     )
 }
@@ -29621,6 +29671,7 @@ fn feasibly_payable_with_tap_payment_mode_in_context(
             // Spell-context feasibility: casts suspend and resume.
             paused: PausedManaPayment::Resumable,
             phyrexian_life_budget: ProbeLifeBudget::AfterAutoTap,
+            life_symbols: casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
         },
     ) {
         return true;
@@ -30225,9 +30276,8 @@ fn has_exact_filter_land_payment_witness(
     cost: &ManaCost,
     probe: Option<&PriorityCastProbe>,
 ) -> bool {
-    let accepts = |after_filter: &GameState| {
-        can_pay_cost_after_auto_tap_with_probe(after_filter, player, source_id, cost, None)
-    };
+    let accepts =
+        |after_filter: &GameState| manual_route_step_pays(after_filter, player, source_id, cost);
     match probe.filter(|probe| probe.player() == player && probe.is_for_state(state)) {
         Some(probe) => probe.any_filter_land_route(accepts),
         None => has_exact_filter_land_payment_successor(state, player, accepts),
@@ -30306,9 +30356,7 @@ fn has_held_tap_untap_payment_witness(
                                 .any(|untapped| {
                                     untapped.objects.get(&untap.source.object_id).is_some_and(
                                         |object| !object.tapped && object.zone == Zone::Battlefield,
-                                    ) && can_pay_cost_after_auto_tap_with_probe(
-                                        &untapped, player, source_id, cost, None,
-                                    )
+                                    ) && manual_route_step_pays(&untapped, player, source_id, cost)
                                 })
                         })
                 })
@@ -35706,6 +35754,7 @@ pub(super) fn announced_x_mana_is_payable(
                 } else {
                     ProbeLifeBudget::BeforeAutoTap
                 },
+                life_symbols: casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
             },
         );
         payable && !mana_ability_cost_payment_is_paused(&board)
@@ -35853,6 +35902,7 @@ fn automatic_activation_phyrexian_life_payable_now(
             // resume after a costed-source choice.
             paused: PausedManaPayment::Resumable,
             phyrexian_life_budget: ProbeLifeBudget::BeforeAutoTap,
+            life_symbols: casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
         },
     )
 }
