@@ -23207,8 +23207,9 @@ pub(super) fn pay_with_mana_alone(
 /// symbol.
 ///
 /// It is a last resort: `None` whenever tapping for every symbol pays, stops for a
-/// player's choice, or the caster has a manual route, so none of those payments
-/// changes. The remainder with the fewest life payments whose mana the sources
+/// player's choice, or the caster of a spell has a manual route, so none of those
+/// payments changes. An activation's manual payment is preferred where it is offered
+/// (`casting::activation_offer_payment_mode`). The remainder with the fewest life payments whose mana the sources
 /// really make is taken. Sacrificial sources are not used, because their
 /// sacrifice is the player's choice.
 fn cost_with_needed_symbols_left_to_life(
@@ -26439,7 +26440,8 @@ pub fn enter_payment_step(
     // proves the real Auto payer can complete the locked obligation.
     // CR 107.4f + CR 605.3a: It must do so without leaving a symbol to life for the
     // sake of the rest. Where it can't, the caster may know a cheaper payment by hand,
-    // so the payment step opens; confirming it still leaves the symbols to life.
+    // so the payment step opens; confirming it leaves the symbols to life unless a manual
+    // route is known.
     let should_auto_finalize = state.pending_cast.as_ref().is_some_and(|pending| {
         if has_tapped_replicate_reservation(state, pending) {
             return false;
