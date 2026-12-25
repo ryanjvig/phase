@@ -36664,6 +36664,9 @@ pub fn can_activate_ability_now_with_payment_mode(
 /// them life ([`payable_with_mana_ability_window_life`]). `None` when neither
 /// can. The manual verdict runs only for a cost whose window route pays life
 /// while the player controls such a mana ability.
+///
+/// CR 107.4f: leaving symbols to life so that the sources pay for the rest is the last
+/// resort: both modes are judged with mana for every symbol first.
 pub(crate) fn activation_offer_payment_mode(
     state: &GameState,
     player: PlayerId,
@@ -36672,13 +36675,37 @@ pub(crate) fn activation_offer_payment_mode(
     restriction_gates: &restrictions::ActivationRestrictionStaticGates,
 ) -> Option<CastPaymentMode> {
     with_untap_witness_search_scope(|| {
-        activation_offer_payment_mode_inner(
-            state,
-            player,
-            source_id,
-            ability_index,
-            restriction_gates,
-        )
+        let offer = || {
+            activation_offer_payment_mode_inner(
+                state,
+                player,
+                source_id,
+                ability_index,
+                restriction_gates,
+            )
+        };
+        let life_colors = super::static_abilities::player_life_payment_colors(state, player);
+        let life_can_pay = activation_ability_definition(state, source_id, ability_index)
+            .and_then(|def| def.cost)
+            .is_some_and(|cost| {
+                mana_payment::cost_has_life_payable_shard(
+                    &activation_mana_component(&cost),
+                    life_colors,
+                )
+            });
+        if !life_can_pay {
+            return offer();
+        }
+        casting_costs::tapping_for_every_symbol(offer).or_else(|| {
+            can_activate_ability_now_with_restriction_gates(
+                state,
+                player,
+                source_id,
+                ability_index,
+                restriction_gates,
+            )
+            .then_some(CastPaymentMode::Auto)
+        })
     })
 }
 
@@ -37232,7 +37259,7 @@ fn witness_mana_payment_board(
         ability_index,
         mana_cost,
         &excluded_sources,
-        casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
+        casting_costs::LifeSymbolPlan::TapForEvery,
     )
 }
 

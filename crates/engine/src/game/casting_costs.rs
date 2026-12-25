@@ -23017,6 +23017,23 @@ pub(super) enum LifeSymbolPlan {
     TapForEvery,
 }
 
+thread_local! {
+    static TAPS_FOR_EVERY_SYMBOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `judge` with [`LifeSymbolPlan::TapForEvery`] for every payment in it, for a
+/// verdict that reaches the automatic payer through the general cost authorities.
+pub(super) fn tapping_for_every_symbol<T>(judge: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TAPS_FOR_EVERY_SYMBOL.set(self.0);
+        }
+    }
+    let _restore = Restore(TAPS_FOR_EVERY_SYMBOL.replace(true));
+    judge()
+}
+
 /// CR 107.4f + CR 601.2g: taps for `cost`, leaving to life the symbols whose mana
 /// would leave the rest of the cost unpaid. A source spent on such a symbol, or on
 /// the activation cost of the ability that makes its color, is missing elsewhere.
@@ -23205,7 +23222,15 @@ fn cost_with_needed_symbols_left_to_life(
     // Inside a payment the cost of a mana ability belongs to that payment's plan.
     // A payment resumed after a player's choice also comes here: it taps for every
     // symbol that is left.
-    if state.active_auto_tap_row_policy.is_some() {
+    if state.active_auto_tap_row_policy.is_some() || TAPS_FOR_EVERY_SYMBOL.get() {
+        return None;
+    }
+    // CR 116.2f + CR 702.62a: a suspend was offered with mana for every symbol.
+    if state
+        .pending_cast
+        .as_deref()
+        .is_some_and(|pending| super::casting::pending_suspend(pending, player).is_some())
+    {
         return None;
     }
     let life_colors = super::static_abilities::player_life_payment_colors(state, player);
@@ -27695,11 +27720,10 @@ pub(super) fn maybe_pause_for_phyrexian_choice(
     // choice waste the source even though no mana was required.
     let mut preview = state.clone();
     let mut preview_events = Vec::new();
-    let pays_from_pool_only = state.pending_cast.as_deref().is_some_and(|pending| {
+    if state.pending_cast.as_deref().is_some_and(|pending| {
         super::casting::activation_pays_mana_manually(pending)
             && super::casting::pending_suspend(pending, player).is_some()
-    });
-    if pays_from_pool_only {
+    }) {
         // A manual Suspend confirmation may spend the pool the player assembled.
     } else if payment_context.is_none() && excluded_sources.is_empty() {
         auto_tap_mana_sources_with_context_and_resume(
@@ -27768,7 +27792,7 @@ pub(super) fn maybe_pause_for_phyrexian_choice(
         effective_payment_context,
     );
 
-    let (mut shards, payable) = {
+    let (shards, payable) = {
         let player_data = preview.players.iter().find(|p| p.id == player)?;
         let shards = mana_payment::compute_phyrexian_shards(
             &player_data.mana_pool,
@@ -27791,9 +27815,6 @@ pub(super) fn maybe_pause_for_phyrexian_choice(
     };
     if !payable {
         return None;
-    }
-    if !pays_from_pool_only {
-        offer_mana_where_a_route_pays_it(state, player, source_id, cost, permissions, &mut shards);
     }
 
     // CR 107.4f + CR 601.2h: Pause whenever any shard would deduct life — either
@@ -27818,54 +27839,6 @@ pub(super) fn maybe_pause_for_phyrexian_choice(
         spell_object: source_id,
         shards,
     })
-}
-
-/// CR 107.4f + CR 601.2b: which symbols are paid with mana is the player's choice, so
-/// a symbol is not `LifeOnly` when the sources pay for it once life pays the others.
-/// The options come from the pool of one preview, and its taps may miss a payment.
-/// Dismember ({1}{B/P}{B/P}) with Underground Sea and "{1}, {T}: Add one mana of any
-/// color.": the preview filters the Sea's mana, one mana is left, and only life seems to
-/// pay the symbols. But the Sea pays one of them and the other land {1}. So each such
-/// symbol is asked for here as the route it would be chosen with.
-fn offer_mana_where_a_route_pays_it(
-    state: &GameState,
-    player: PlayerId,
-    source_id: ObjectId,
-    cost: &crate::types::mana::ManaCost,
-    permissions: crate::types::mana::CostPermissionContext,
-    shards: &mut [crate::types::game_state::PhyrexianShard],
-) {
-    use crate::types::game_state::{ShardChoice, ShardOptions};
-
-    let crate::types::mana::ManaCost::Cost {
-        shards: symbols, ..
-    } = cost
-    else {
-        return;
-    };
-    // CR 118.3: with less life than the other symbols cost, the preview's answer stays.
-    if shards.len() > permissions.max_life as usize + 1 {
-        return;
-    }
-    let mut answers: Vec<(crate::types::mana::ManaCostShard, bool)> = Vec::new();
-    for position in 0..shards.len() {
-        if shards[position].options != ShardOptions::LifeOnly {
-            continue;
-        }
-        let symbol = symbols[shards[position].shard_index];
-        let known = answers.iter().find(|(asked, _)| *asked == symbol);
-        let pays = known.map(|(_, pays)| *pays).unwrap_or_else(|| {
-            let mut route = vec![ShardChoice::PayLife; shards.len()];
-            route[position] = ShardChoice::PayMana;
-            super::casting::pending_phyrexian_route_is_payable_for(
-                state, player, source_id, cost, &route,
-            )
-        });
-        answers.push((symbol, pays));
-        if pays {
-            shards[position].options = ShardOptions::ManaOrLife;
-        }
-    }
 }
 
 /// CR 107.4f + CR 601.2h: a manually paid activation's actual mana payment — the

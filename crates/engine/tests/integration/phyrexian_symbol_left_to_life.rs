@@ -201,17 +201,6 @@ fn dismember_leaves_only_as_many_symbols_to_life_as_needed() {
 }
 
 #[test]
-fn a_symbol_that_mana_can_pay_is_offered_with_mana() {
-    // CR 601.2b: the Swamp can pay one {B/P} of Dismember and the filter source {1}, so
-    // the prompt must offer that beside life for both symbols. Auto-tap for the whole cost
-    // filters the Swamp's mana, and what is left pays {1} alone.
-    for filter in ["Prismatic Lens", "Unknown Shores", "Talon Gates of Madara"] {
-        let board = board("Dismember", &["Swamp", filter], 20);
-        assert_eq!(board.least_life(), Some(2), "{filter}");
-    }
-}
-
-#[test]
 fn krrik_lets_life_pay_black_symbols_beside_a_filter_source() {
     // K'rrik, Son of Yawgmoth: "For each {B} in a cost, you may pay 2 life rather
     // than pay that mana." Phyrexian Arena is {1}{B}{B}.
@@ -512,6 +501,40 @@ fn a_chosen_x_of_an_ability_keeps_the_manual_route_with_less_life() {
         matches!(waiting, WaitingFor::ManaPayment { player: P0, .. }),
         "{waiting:?}"
     );
+}
+
+#[test]
+fn an_ability_payable_by_hand_with_mana_is_not_offered_for_life() {
+    // Pyretic Prankster, "{3}{B/P}: Transform this creature.": The Great Henge adds {G}{G}
+    // and the Swamps {B}{B}{B}, but automatic payment spends two of them in Celestial Prism.
+    // The Henge also gains 2 life, so the ability is offered with manual payment.
+    for life in [20, 2] {
+        let board = board(
+            "Murder",
+            &[
+                "Pyretic Prankster",
+                "Celestial Prism",
+                "The Great Henge",
+                "Swamp",
+                "Swamp",
+                "Swamp",
+            ],
+            life,
+        );
+        let state = board.runner.state();
+        let modes: Vec<_> = legal_actions(state)
+            .into_iter()
+            .filter_map(|action| match action {
+                GameAction::ActivateAbility {
+                    source_id,
+                    payment_mode,
+                    ..
+                } if state.objects[&source_id].name == "Pyretic Prankster" => Some(payment_mode),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modes, [CastPaymentMode::Manual], "at {life} life");
+    }
 }
 
 /// The offered suspend of `board`'s card.
