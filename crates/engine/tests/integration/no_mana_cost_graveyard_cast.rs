@@ -279,6 +279,69 @@ fn ark_of_hunger_does_not_cast_a_milled_card_with_no_mana_cost() {
     }
 }
 
+/// `attacker` attacks alone and its trigger targets `card`, paying every
+/// optional cost; the turn goes on to the postcombat main phase.
+fn attack(r: &mut GameRunner, attacker: ObjectId, card: ObjectId) {
+    r.advance_to_combat();
+    r.declare_attackers(&[(attacker, AttackTarget::Player(P1))])
+        .expect("the attack is declared");
+    for _ in 0..40 {
+        let state = r.state();
+        let action = match &state.waiting_for {
+            WaitingFor::Priority { .. } if state.phase == Phase::PostCombatMain => return,
+            WaitingFor::Priority { .. } => GameAction::PassPriority,
+            WaitingFor::OptionalEffectChoice { .. } => {
+                GameAction::DecideOptionalEffect { accept: true }
+            }
+            WaitingFor::PayCost { choices, .. } => GameAction::SelectCards {
+                cards: choices.clone(),
+            },
+            WaitingFor::TriggerTargetSelection { .. } => GameAction::ChooseTarget {
+                target: Some(TargetRef::Object(card)),
+            },
+            other => panic!("unexpected prompt {other:?}"),
+        };
+        r.act(action).expect("the answer is accepted");
+    }
+    panic!("the postcombat main phase didn't begin");
+}
+
+/// CR 702.133a: jump-start adds a discard to the mana cost and doesn't replace
+/// it.
+#[test]
+fn filigree_racer_does_not_jump_start_a_card_with_no_mana_cost() {
+    for card in [DIVINATION, VISION] {
+        let (mut r, ids) = board(&[
+            (P0, "Filigree Racer", Zone::Battlefield),
+            (P0, "Memnite", Zone::Battlefield),
+            (P0, "Forest", Zone::Hand),
+            (P0, card, Zone::Graveyard),
+        ]);
+        r.state_mut().players[0].energy = 2;
+        for creature_ids in [vec![], vec![ids[1]]] {
+            r.act(GameAction::CrewVehicle {
+                vehicle_id: ids[0],
+                creature_ids,
+            })
+            .expect("Memnite crews the Racer");
+        }
+        settle(&mut r, None);
+        attack(&mut r, ids[0], ids[3]);
+        assert_eq!(r.state().players[0].energy, 0);
+        assert_eq!(
+            effective_keyword_instances(r.state(), ids[3], KeywordKind::JumpStart).len(),
+            1,
+            "{card} has jump-start"
+        );
+        fund(&mut r, "UCC");
+        if card == VISION {
+            assert_refused(&mut r, ids[3]);
+        } else {
+            assert_castable(&mut r, ids[3]);
+        }
+    }
+}
+
 /// CR 113.2c + CR 118.9a: of two flashback instances, only the one with a
 /// payable cost casts the card, whichever was granted last.
 #[test]
@@ -297,27 +360,7 @@ fn the_fugitive_doctors_flashback_stays_payable_beside_liers() {
         fund(&mut r, "W");
         cast(&mut r, inspector).expect("Thraben Inspector is cast");
         settle(&mut r, None);
-        r.advance_to_combat();
-        r.declare_attackers(&[(doctor, AttackTarget::Player(P1))])
-            .expect("the Doctor attacks");
-        for _ in 0..40 {
-            let state = r.state();
-            let action = match &state.waiting_for {
-                WaitingFor::Priority { .. } if state.phase == Phase::PostCombatMain => break,
-                WaitingFor::Priority { .. } => GameAction::PassPriority,
-                WaitingFor::OptionalEffectChoice { .. } => {
-                    GameAction::DecideOptionalEffect { accept: true }
-                }
-                WaitingFor::PayCost { choices, .. } => GameAction::SelectCards {
-                    cards: choices.clone(),
-                },
-                WaitingFor::TriggerTargetSelection { .. } => GameAction::ChooseTarget {
-                    target: Some(TargetRef::Object(vision)),
-                },
-                other => panic!("unexpected prompt {other:?}"),
-            };
-            r.act(action).expect("the answer is accepted");
-        }
+        attack(&mut r, doctor, vision);
         if lier_zone == Zone::Hand {
             fund(&mut r, "UUCCC");
             cast(&mut r, lier).expect("Lier is cast");
