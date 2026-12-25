@@ -22998,8 +22998,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Tapping sources stopped for a player's choice (CR 616.1), before the pool was
-/// complete.
+/// Tapping sources stopped for a player's choice (the order of replacement
+/// effects, CR 616.1, or a triggered mana ability's), before the pool was complete.
 struct TappingPaused;
 
 /// CR 107.4f + CR 601.2g: taps for `cost`, leaving to life the symbols whose mana
@@ -23086,12 +23086,16 @@ fn auto_tap_mana_sources_inner(
     let life_payments =
         |tapped_for: &crate::types::mana::ManaCost| -> Result<Option<u32>, TappingPaused> {
             let mut probe = state.clone();
-            tap(&mut probe, tapped_for, &mut Vec::new());
+            let mut probe_events = Vec::new();
+            tap(&mut probe, tapped_for, &mut probe_events);
             if super::casting::mana_ability_cost_payment_is_paused(&probe)
                 || super::triggers::triggered_mana_carrier_owns_interrupted_payment(&probe)
             {
                 return Err(TappingPaused);
             }
+            // CR 605.4a: mana the payment adds after the taps (High Tide) counts too.
+            super::triggers::resolve_tap_mana_triggers_inline(&mut probe, &mut probe_events, 0);
+            super::triggers::settle_echo_bonuses_for_preview(&mut probe, &probe_events);
             let max_life = permissions(&probe).max_life.min(before.max_life);
             let Some(payer) = probe.players.iter().find(|p| p.id == player) else {
                 return Ok(None);
@@ -24069,7 +24073,7 @@ impl<'a> AutoTapRequirements<'a> {
 }
 
 /// The rows one auto-tap plan activates (Phases 0-2 of
-/// [`auto_tap_mana_sources_inner`]). Pure: nothing is tapped here.
+/// [`auto_tap_mana_sources_for_cost`]). Pure: nothing is tapped here.
 struct AutoTapPlan {
     to_tap: Vec<ManaSourceOption>,
     used_sources: HashSet<ObjectId>,
@@ -24981,7 +24985,7 @@ fn rows_without_avoidable_drawback_combinations(
 /// and Phase 3 will pay it exactly as planned here. `consumed` starts as the
 /// plan's own sources and grows as sub-costs claim more.
 ///
-/// Phase 3 of [`auto_tap_mana_sources_inner`] pays a selected sub-cost with a
+/// Phase 3 of [`auto_tap_mana_sources_for_cost`] pays a selected sub-cost with a
 /// nested auto-tap that reduces it against the live pool, excludes the sources
 /// already used and inherits the outer row policy. This plans that payment with
 /// the same planner over `rows` (the rows that policy allows) minus `consumed`,

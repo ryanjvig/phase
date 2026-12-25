@@ -16,7 +16,7 @@ use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
-use engine::types::TargetRef;
+use engine::types::{PlayerId, TargetRef};
 
 use crate::support::shared_card_db;
 
@@ -31,19 +31,24 @@ struct Board {
 /// P0's main phase with `permanents` untapped and `spell` in hand; P1 has a
 /// Grizzly Bears to target.
 fn board(spell: &str, permanents: &[&str], life: i32) -> Board {
-    board_against(spell, permanents, &[], life)
+    board_with(spell, permanents, &[], life)
 }
 
-/// As [`board`], with `opposing` permanents for P1.
-fn board_against(spell: &str, permanents: &[&str], opposing: &[&str], life: i32) -> Board {
+/// As [`board`], with `others`: further cards of either player.
+fn board_with(
+    spell: &str,
+    permanents: &[&str],
+    others: &[(PlayerId, &str, Zone)],
+    life: i32,
+) -> Board {
     let db = shared_card_db().expect("the card fixture is committed");
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain).with_life(P0, life);
     for name in permanents {
         scenario.add_real_card(P0, name, Zone::Battlefield, db);
     }
-    for name in opposing {
-        scenario.add_real_card(P1, name, Zone::Battlefield, db);
+    for &(player, name, zone) in others {
+        scenario.add_real_card(player, name, zone, db);
     }
     let creature = scenario.add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db);
     let spell = scenario.add_real_card(P0, spell, Zone::Hand, db);
@@ -224,10 +229,13 @@ fn floating_mana_goes_through_the_filter_source() {
 fn a_payment_that_stops_at_a_replacement_choice_keeps_its_plan() {
     // Lotus Petal pays {U/P}, but two effects would exile it and P0 orders them
     // (CR 616.1). The mana is only missing until the answer: no life is needed.
-    let mut board = board_against(
+    let mut board = board_with(
         "Phyrexian Metamorph",
         &["Wastes", "Wastes", "Wastes", "Lotus Petal"],
-        &["Rest in Peace", "Leyline of the Void"],
+        &[
+            (P1, "Rest in Peace", Zone::Battlefield),
+            (P1, "Leyline of the Void", Zone::Battlefield),
+        ],
         20,
     );
     let cast = GameAction::CastSpell {
@@ -263,4 +271,38 @@ fn a_payment_that_stops_at_a_replacement_choice_keeps_its_plan() {
     );
     assert_eq!(board.runner.state().objects[&board.spell].zone, Zone::Stack);
     assert_eq!(board.runner.life(P0), 20);
+}
+
+#[test]
+fn mana_that_high_tide_adds_after_the_taps_counts() {
+    // High Tide: "Until end of turn, whenever a player taps an Island for mana,
+    // that player adds an additional {U}." Two Islands make {U}{U}{U}{U}; one {U}
+    // through Unknown Shores is Birthing Pod's {G}. {3}{G/P} needs no life.
+    let mut board = board_with(
+        "Birthing Pod",
+        &["Island", "Island", "Island", "Unknown Shores"],
+        &[(P0, "High Tide", Zone::Hand)],
+        20,
+    );
+    let high_tide = legal_actions(board.runner.state())
+        .into_iter()
+        .find(|action| {
+            matches!(action, GameAction::CastSpell { object_id, .. } if *object_id != board.spell)
+        })
+        .expect("an Island pays for High Tide");
+    board.runner.act(high_tide).expect("cast High Tide");
+    for _ in 0..2 {
+        board
+            .runner
+            .act(GameAction::PassPriority)
+            .expect("both players pass");
+    }
+    let state = board.runner.state();
+    assert!(state.stack.is_empty(), "High Tide resolved");
+    let tapped = state
+        .battlefield
+        .iter()
+        .filter(|id| state.objects[id].tapped);
+    assert_eq!(tapped.count(), 1, "one Island paid for it");
+    assert_eq!(board.cast(&[PayMana]), 0);
 }
