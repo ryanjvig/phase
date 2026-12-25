@@ -491,3 +491,23 @@ fn the_sacrificial_source_is_chosen_before_symbols_are_left_to_life() {
     });
     assert_eq!(untapped.count(), permanents.len());
 }
+
+#[test]
+fn a_mana_source_that_costs_black_itself_ends_the_search() {
+    // K'rrik lets life pay the {U/B} of Sunken Ruins and the {B} of Blood Celebrant too.
+    // Where neither mana nor life pays it, the source is no source, and the search for
+    // symbols to leave to life must not start again from its own cost.
+    let krrik = "K'rrik, Son of Yawgmoth";
+    let yasharn = [(P1, "Yasharn, Implacable Earth", Zone::Battlefield)];
+    for (spell, source, others, life) in [
+        ("Murder", "Sunken Ruins", &[][..], 1),
+        ("Murder", "Blood Celebrant", &[], 1),
+        ("Murder", "Sunken Ruins", &yasharn, 20),
+    ] {
+        let board = board_with(spell, &[krrik, source, "Wastes"], others, life);
+        assert!(board.offer().is_none(), "{source} at {life} life");
+    }
+    // Dismember: {1} from the Wastes and 4 life. The search runs again at 1 life.
+    let board = board("Dismember", &[krrik, "Blood Celebrant", "Wastes"], 5);
+    assert_eq!(board.least_life(), Some(4));
+}

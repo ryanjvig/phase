@@ -30616,14 +30616,16 @@ pub fn can_pay_ability_mana_cost_after_auto_tap(
     ability_index: Option<usize>,
     cost: &crate::types::mana::ManaCost,
 ) -> bool {
-    can_pay_ability_mana_cost_after_auto_tap_excluding(
+    ability_mana_payment_board_after_auto_tap(
         state,
         player,
         source_id,
         ability_index,
         cost,
         &HashSet::new(),
+        casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
     )
+    .is_some()
 }
 
 /// CR 601.2g-h + CR 118.3: run the normal automatic-payment probe for an
@@ -30639,6 +30641,7 @@ fn ability_mana_payment_board_after_auto_tap(
     ability_index: Option<usize>,
     cost: &crate::types::mana::ManaCost,
     excluded_sources: &HashSet<ObjectId>,
+    life_symbols: casting_costs::LifeSymbolPlan,
 ) -> Option<GameState> {
     #[cfg(feature = "test-support")]
     crate::game::perf_counters::record_ability_mana_auto_tap_probe_clone();
@@ -30648,13 +30651,17 @@ fn ability_mana_payment_board_after_auto_tap(
     let activation_context = activation_payment_context(&simulated, source_id, ability_index);
     let activation_ctx = activation_context.as_payment_context();
 
-    let payable = can_pay_mana_cost_after_auto_tap_with_context_in_place(
+    let payable = can_pay_mana_cost_after_auto_tap_with_context_and_cache(
         &mut simulated,
         player,
         Some(source_id),
         cost,
         Some(&activation_ctx),
         excluded_sources,
+        AutoTapProbeOptions {
+            life_symbols,
+            ..Default::default()
+        },
     );
     if !payable {
         return None;
@@ -30663,6 +30670,9 @@ fn ability_mana_payment_board_after_auto_tap(
     Some(simulated)
 }
 
+/// CR 605.3a: [`can_pay_ability_mana_cost_after_auto_tap`] for the mana cost of a mana
+/// ability. It taps for every symbol: the search for symbols to leave to life asks
+/// which mana sources can be activated, and so it can't be part of the answer.
 pub fn can_pay_ability_mana_cost_after_auto_tap_excluding(
     state: &GameState,
     player: PlayerId,
@@ -30678,6 +30688,7 @@ pub fn can_pay_ability_mana_cost_after_auto_tap_excluding(
         ability_index,
         cost,
         excluded_sources,
+        casting_costs::LifeSymbolPlan::TapForEvery,
     )
     .is_some()
 }
@@ -37111,6 +37122,7 @@ fn witness_mana_payment_board(
         ability_index,
         mana_cost,
         &excluded_sources,
+        casting_costs::LifeSymbolPlan::LeaveWhenNeeded,
     )
 }
 
