@@ -331,12 +331,11 @@ fn kentaro_keeps_the_graveyard_cast_of_a_samurai() {
             (P0, "Kentaro, the Smiling Cat", Zone::Battlefield),
             (P0, other, Zone::Battlefield),
             (P0, ASMOR, Zone::Graveyard),
-            (P0, "Black Lotus", Zone::Hand),
         ]);
-        cast(&mut r, ids[4]).expect("Black Lotus is cast");
-        settle(&mut r, None);
         if samurai {
             assert_castable(&mut r, ids[3]);
+            settle(&mut r, None);
+            assert_eq!(r.state().objects[&ids[3]].zone, Zone::Battlefield);
         } else {
             assert_refused(&mut r, ids[3]);
         }
