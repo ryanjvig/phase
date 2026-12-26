@@ -4937,6 +4937,7 @@ pub(super) fn cast_has_elected_alternative_cost(
 /// zone (Fires of Invention). The engine offers neither from a graveyard, so
 /// refusing that cast would lose one that is legal and free. A cost with something
 /// to pay (Fist of Suns) doesn't count: this cast would pay nothing.
+/// The cast isn't recorded as As Foretold's one use of the turn.
 fn graveyard_cast_has_free_alternative(
     state: &GameState,
     player: PlayerId,

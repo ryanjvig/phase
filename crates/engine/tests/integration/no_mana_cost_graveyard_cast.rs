@@ -333,7 +333,8 @@ fn another_alternative_cost_makes_no_graveyard_cast_free() {
     }
 }
 
-/// CR 118.9: As Foretold's cost can be paid once each turn.
+/// CR 118.6: As Foretold says "Once each turn", so after that use the missing mana
+/// cost is unpayable again.
 #[test]
 fn as_foretold_used_this_turn_changes_nothing() {
     let (mut r, ids) = board(&[
