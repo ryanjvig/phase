@@ -22231,16 +22231,31 @@ fn finalize_cast_with_phyrexian_choices_inner(
     // CR 118.9 + CR 601.2b: consume a once-per-turn `CastWithAlternativeCost`
     // grant's slot (As Foretold) when its alternative cost was applied to this
     // cast — recorded on the ability context at the alt-vs-printed choice (or the
-    // timing-immediate branch). Unlimited grants / self-options carry `None`.
+    // timing-immediate branch), or as a graveyard cast of a card with no mana cost
+    // was prepared. Unlimited grants / self-options carry `None`.
     // Consumed at finalize (not at accept) so an aborted cast — which
     // `handle_cancel_cast` reverts before finalize — never spends the slot, matching
-    // every sibling permission. As Foretold's grant rides `CastingVariant::Normal`,
-    // so the `match casting_variant` above never covers it — this is a separate block.
+    // every sibling permission. As Foretold's grant is no casting variant, so the
+    // match above never covers it — this is a separate block.
     if let Some(src) = alt_cost_grant_source {
+        // A graveyard cast may have used a free cast from any zone instead (Chandra,
+        // Pride of Avishkar's emblem), which counts its uses with those from the hand.
+        let casts_free = state.objects.get(&src).is_some_and(|source| {
+            source.static_definitions.iter_all().any(|def| {
+                matches!(
+                    def.mode,
+                    crate::types::statics::StaticMode::CastFromHandFree { .. }
+                )
+            })
+        });
         crate::game::ledger::consume_once_per_turn_permission(
             state,
             src,
-            crate::types::resolved_commands::ResolvedOncePerTurnPermission::AlternativeCostGrant,
+            if casts_free {
+                crate::types::resolved_commands::ResolvedOncePerTurnPermission::HandCastFree
+            } else {
+                crate::types::resolved_commands::ResolvedOncePerTurnPermission::AlternativeCostGrant
+            },
         )
         .expect("alternative-cost grant must have an unused ledger slot");
     }

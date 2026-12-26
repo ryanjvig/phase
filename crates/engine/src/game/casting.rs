@@ -1000,6 +1000,10 @@ struct PreparedSpellCast {
     /// (`stamp_prepared_cast_context`); `AwaitingSlot` must first get its
     /// per-type slot from `ChoosePermanentTypeSlot`.
     graveyard_authority: Option<GraveyardAuthorityResolution>,
+    /// CR 118.9a + CR 601.2b: the once-per-turn grant (As Foretold) whose cost a
+    /// graveyard cast pays instead of its missing mana cost. Stamped onto the
+    /// ability's context like the permission above; finalization spends it.
+    alt_cost_grant_source: Option<ObjectId>,
     top_of_library_cast_latch: Option<Box<crate::types::game_state::TopOfLibraryCastLatch>>,
     /// CR 113.2c + CR 601.2b: the keyword instance this cast announced for an
     /// instance-elected method (`keywords::instance_elected_kind`); `None`
@@ -4932,19 +4936,43 @@ pub(super) fn cast_has_elected_alternative_cost(
     })
 }
 
-/// CR 118.6a: whether `obj`, cast from a graveyard, could be cast for nothing
-/// instead of for its missing mana cost: As Foretold's {0}, Kentaro's {X} with X its
-/// mana value of 0 (CR 202.3a), or a free cast from any zone (Fires of Invention).
+/// The free alternative cost a graveyard cast takes in place of a missing mana cost.
+struct GraveyardFreeAlternative {
+    /// The grant whose one use of the turn this cast spends; `None` for an unlimited one.
+    once_per_turn_source: Option<ObjectId>,
+}
+
+/// CR 118.6a + CR 118.9a: what `obj`, cast from a graveyard, costs instead of its
+/// missing mana cost, if that is nothing: As Foretold's {0}, Kentaro's {X} with X its
+/// mana value of 0 (CR 202.3a), or a free cast from any zone (Fires of Invention). An
+/// unlimited one is taken before one that is used up.
 /// The engine offers none of them from a graveyard, so refusing that cast would lose
 /// one that is legal and free. A cost with something to pay (Fist of Suns) doesn't
 /// count: this cast would pay nothing.
-/// The cast isn't recorded as As Foretold's one use of the turn.
-fn graveyard_cast_has_free_alternative(
+fn graveyard_cast_free_alternative(
     state: &GameState,
     player: PlayerId,
     obj: &GameObject,
-) -> bool {
-    super::functioning_abilities::game_active_statics(state).any(|(source, def)| {
+    casting_permission_index: Option<CastingPermissionIndex>,
+    casting_variant: CastingVariant,
+) -> Option<GraveyardFreeAlternative> {
+    // CR 118.9a: a cast that already has an alternative cost takes no other.
+    if !graveyard_cast_keeps_mana_cost(casting_variant)
+        || !matches!(obj.mana_cost, ManaCost::NoCost)
+        || casting_permission_index.is_some_and(|CastingPermissionIndex(index)| {
+            !obj.casting_permissions
+                .get(index)
+                .is_some_and(|permission| permission.is_normal_cost_authority_for_rider())
+        })
+        || next_spell_without_paying_applies(state, player, obj.id, casting_variant)
+    {
+        return None;
+    }
+    // CR 601.2a: the filters read the proposed spell, which `player` controls even if
+    // the card is another player's (Maskwood Nexus makes it a Samurai only then).
+    let proposed = OnceCell::new();
+    let mut once_per_turn_source = None;
+    for (source, def) in super::functioning_abilities::game_active_statics(state) {
         let (frequency, used) = match &def.mode {
             StaticMode::CastWithAlternativeCost {
                 cost: AbilityCost::Mana { cost },
@@ -4959,22 +4987,56 @@ fn graveyard_cast_has_free_alternative(
                 frequency,
                 origin: CastFreeOrigin::DefaultCastPermission,
             } if source.controller == player => (frequency, &state.hand_cast_free_permissions_used),
-            _ => return false,
+            _ => continue,
         };
-        (frequency.is_unlimited() || !used.contains(&source.id))
-            && def.affected.as_ref().is_none_or(|filter| {
-                super::filter::spell_object_matches_filter_from_state_for(
-                    state,
-                    obj,
-                    Zone::Graveyard,
-                    player,
-                    filter,
-                    source.id,
-                    &state.all_creature_types,
-                    false,
-                )
-            })
+        if !frequency.is_unlimited() && used.contains(&source.id) {
+            continue;
+        }
+        let matches = def.affected.as_ref().is_none_or(|filter| {
+            proposed
+                .get_or_init(|| {
+                    project_spell_on_stack(state, player, obj.id, Some(casting_variant))
+                })
+                .as_ref()
+                .is_some_and(|(view, _)| {
+                    super::filter::spell_object_matches_filter_from_state_for(
+                        view,
+                        &view.objects[&obj.id],
+                        Zone::Graveyard,
+                        player,
+                        filter,
+                        source.id,
+                        &view.all_creature_types,
+                        false,
+                    )
+                })
+        });
+        if matches && frequency.is_unlimited() {
+            return Some(GraveyardFreeAlternative {
+                once_per_turn_source: None,
+            });
+        }
+        // Of several, take the permanent that entered last: As Foretold gains a time
+        // counter each turn, so the older one can pay for more.
+        if matches && (source.zone == Zone::Battlefield || once_per_turn_source.is_none()) {
+            once_per_turn_source = Some(source.id);
+        }
+    }
+    once_per_turn_source.map(|source| GraveyardFreeAlternative {
+        once_per_turn_source: Some(source),
     })
+}
+
+/// CR 601.2f + CR 702.81a + CR 702.133a: from a graveyard, a permission, retrace and
+/// jump-start replace no mana cost, so their casts pay the printed one.
+fn graveyard_cast_keeps_mana_cost(casting_variant: CastingVariant) -> bool {
+    matches!(
+        casting_variant,
+        CastingVariant::Normal
+            | CastingVariant::GraveyardPermission { .. }
+            | CastingVariant::Retrace
+            | CastingVariant::JumpStart
+    )
 }
 
 /// CR 118.6 + CR 601.2h: whether this cast would pay a mana cost the card
@@ -4985,10 +5047,6 @@ fn graveyard_cast_has_free_alternative(
 /// mana cost" grant never has this provenance, and a pending next-spell one is
 /// excluded here. Methods with their own alternative cost never elect this
 /// slot (`selected_object_cast_permission_index`).
-///
-/// From a graveyard, a permission (CR 601.2f), retrace (CR 702.81a) and
-/// jump-start (CR 702.133a) replace no mana cost, so their casts pay the printed
-/// one.
 pub(super) fn cast_pays_nonexistent_printed_cost(
     state: &GameState,
     player: PlayerId,
@@ -4999,18 +5057,20 @@ pub(super) fn cast_pays_nonexistent_printed_cost(
 ) -> bool {
     let method_pays_printed_cost = match origin {
         Zone::Hand | Zone::Command => casting_variant == CastingVariant::Normal,
-        Zone::Graveyard => matches!(
-            casting_variant,
-            CastingVariant::Normal
-                | CastingVariant::GraveyardPermission { .. }
-                | CastingVariant::Retrace
-                | CastingVariant::JumpStart
-        ),
+        Zone::Graveyard => graveyard_cast_keeps_mana_cost(casting_variant),
         Zone::Library | Zone::Battlefield | Zone::Stack | Zone::Exile => false,
     };
     let pays_missing_cost = method_pays_printed_cost
         && matches!(obj.mana_cost, ManaCost::NoCost)
-        && !(origin == Zone::Graveyard && graveyard_cast_has_free_alternative(state, player, obj));
+        && !(origin == Zone::Graveyard
+            && graveyard_cast_free_alternative(
+                state,
+                player,
+                obj,
+                casting_permission_index,
+                casting_variant,
+            )
+            .is_some());
     if casting_permission_index.is_none() && pays_missing_cost {
         return !unlimited_hand_cast_free_applies(state, player, obj, casting_variant)
             && !next_spell_without_paying_applies(state, player, obj.id, casting_variant);
@@ -13348,6 +13408,18 @@ fn prepare_spell_cast_announced_inner(
     // `SpellCast` events, and cast-origin triggers while physical movement still
     // reads `obj.zone`.
     let origin_zone = crate::game::game_object::CastOrigin::effective(obj).zone;
+    let alt_cost_grant_source = (obj.zone == Zone::Graveyard)
+        .then(|| {
+            graveyard_cast_free_alternative(
+                state,
+                player,
+                obj,
+                casting_permission_index,
+                casting_variant,
+            )
+        })
+        .flatten()
+        .and_then(|alternative| alternative.once_per_turn_source);
     Ok(PreparedSpellCast {
         linked_exile: Vec::new(),
         object_id,
@@ -13362,6 +13434,7 @@ fn prepare_spell_cast_announced_inner(
         origin_zone,
         payment_mode: CastPaymentMode::Auto,
         graveyard_authority,
+        alt_cost_grant_source,
         top_of_library_cast_latch: top_of_library_permission_src
             .map(|grant| Box::new(grant.latch())),
         alternative_cost_keyword,
@@ -25046,6 +25119,7 @@ fn stamp_prepared_cast_context(prepared: &PreparedSpellCast, ability: &mut Resol
     // targets chosen for it.
     ability.start_target_record_recursive();
     ability.context.top_of_library_cast_latch = prepared.top_of_library_cast_latch.clone();
+    ability.context.alt_cost_grant_source = prepared.alt_cost_grant_source;
     if let Some(GraveyardAuthorityResolution::Complete(authority)) = &prepared.graveyard_authority {
         stamp_graveyard_authority(ability, authority);
     }
