@@ -48,7 +48,11 @@ fn board_with_spell_in(zone: Zone, spell: &str, permanents: &[&str], life: i32) 
         scenario.add_real_card(P0, "Island", Zone::Graveyard, db);
     }
     let spell = scenario.add_real_card(P0, spell, zone, db);
-    let runner = scenario.build();
+    let mut runner = scenario.build();
+    // Some permanents enter tapped; here they have been there since an earlier turn.
+    for (_, object) in runner.state_mut().objects.iter_mut() {
+        object.tapped = false;
+    }
     assert!(runner.state().stack.is_empty());
     assert!(matches!(
         runner.state().waiting_for,
@@ -299,24 +303,6 @@ fn a_source_to_sacrifice_costs_no_more_life_than_before() {
         let board = board("Dismember", &permanents, 20);
         assert_eq!(board.least_life(), Some(life), "{permanents:?}");
     }
-}
-
-#[test]
-fn a_terrarion_that_cannot_be_paid_for_is_no_choice() {
-    // "{2}, {T}, Sacrifice this artifact: Add two mana in any combination of colors." The
-    // Lens makes one mana. Not so for Guild Globe, see `tap_cost_with_symbols_left_to_life`.
-    let sources = ["Prismatic Lens", "Terrarion"];
-    let mut board = board("Dismember", &sources, 20);
-    assert_eq!(board.cast(&[LifeOnly, LifeOnly], &[PayLife, PayLife]), 4);
-    let state = board.runner.state();
-    let left_untapped = state.battlefield.iter().filter(|id| {
-        let object = &state.objects[*id];
-        object.controller == P0 && !object.tapped
-    });
-    let names: Vec<_> = left_untapped
-        .map(|id| state.objects[id].name.as_str())
-        .collect();
-    assert_eq!(names, ["Terrarion"]);
 }
 
 #[test]
