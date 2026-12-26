@@ -4933,10 +4933,11 @@ pub(super) fn cast_has_elected_alternative_cost(
 }
 
 /// CR 118.6a: whether `obj`, cast from a graveyard, could be cast for nothing
-/// instead of for its missing mana cost: As Foretold's {0}, or a free cast from any
-/// zone (Fires of Invention). The engine offers neither from a graveyard, so
-/// refusing that cast would lose one that is legal and free. A cost with something
-/// to pay (Fist of Suns) doesn't count: this cast would pay nothing.
+/// instead of for its missing mana cost: As Foretold's {0}, Kentaro's {X} with X its
+/// mana value of 0 (CR 202.3a), or a free cast from any zone (Fires of Invention).
+/// The engine offers none of them from a graveyard, so refusing that cast would lose
+/// one that is legal and free. A cost with something to pay (Fist of Suns) doesn't
+/// count: this cast would pay nothing.
 /// The cast isn't recorded as As Foretold's one use of the turn.
 fn graveyard_cast_has_free_alternative(
     state: &GameState,
@@ -4949,7 +4950,9 @@ fn graveyard_cast_has_free_alternative(
                 cost: AbilityCost::Mana { cost },
                 frequency,
                 ..
-            } if cost.is_without_paying_mana() => {
+            } if super::keywords::resolve_keyword_mana_cost(state, obj.id, cost)
+                .is_without_paying_mana() =>
+            {
                 (frequency, &state.alt_cost_grant_permissions_used)
             }
             StaticMode::CastFromHandFree {
@@ -11795,8 +11798,8 @@ fn casting_candidates(
 
 /// CR 113.2c + CR 601.2b: one candidate per distinct keyword instance of an
 /// instance-elected method (each instance is its own alternative cost); every
-/// other method stays one plain candidate. An instance whose cost can't be
-/// read (an unparsed escape with no residual) offers nothing.
+/// other method stays one plain candidate. An escape whose cost can't be read
+/// (unparsed, with no residual) or can't be paid (CR 118.6) offers nothing.
 fn instance_candidates(
     state: &GameState,
     object_id: ObjectId,

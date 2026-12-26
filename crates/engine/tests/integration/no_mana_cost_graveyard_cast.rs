@@ -42,6 +42,7 @@ fn board(cards: &[(PlayerId, &str, Zone)]) -> (GameRunner, Vec<ObjectId>) {
         }
     }
     let mut r = s.build();
+    r.state_mut().all_creature_types = db.creature_type_vocabulary().to_vec();
     rehydrate_game_from_card_db(r.state_mut(), db);
     (r, ids)
 }
@@ -312,6 +313,34 @@ fn as_foretold_replaces_no_unpayable_alternative_cost() {
         VISION,
         KeywordKind::Harmonize,
     );
+}
+
+/// CR 202.3a + CR 118.6a: Kentaro lets {X} be paid for a Samurai spell, where X is
+/// its mana value: 0 for a card with no mana cost. Only Maskwood Nexus makes this
+/// one a Samurai.
+#[test]
+fn kentaro_keeps_the_graveyard_cast_of_a_samurai() {
+    for samurai in [true, false] {
+        let other = if samurai {
+            "Maskwood Nexus"
+        } else {
+            "Ornithopter"
+        };
+        let (mut r, ids) = board(&[
+            (P0, "Lurrus of the Dream-Den", Zone::Battlefield),
+            (P0, "Kentaro, the Smiling Cat", Zone::Battlefield),
+            (P0, other, Zone::Battlefield),
+            (P0, ASMOR, Zone::Graveyard),
+            (P0, "Black Lotus", Zone::Hand),
+        ]);
+        cast(&mut r, ids[4]).expect("Black Lotus is cast");
+        settle(&mut r, None);
+        if samurai {
+            assert_castable(&mut r, ids[3]);
+        } else {
+            assert_refused(&mut r, ids[3]);
+        }
+    }
 }
 
 /// CR 118.6a: an alternative cost with something to pay, for a cast from the
