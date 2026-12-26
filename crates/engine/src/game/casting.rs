@@ -4932,6 +4932,47 @@ pub(super) fn cast_has_elected_alternative_cost(
     })
 }
 
+/// CR 118.6a: whether `obj`, cast from a graveyard, could be cast for nothing
+/// instead of for its missing mana cost: As Foretold's {0}, or a free cast from any
+/// zone (Fires of Invention). The engine offers neither from a graveyard, so
+/// refusing that cast would lose one that is legal and free. A cost with something
+/// to pay (Fist of Suns) doesn't count: this cast would pay nothing.
+fn graveyard_cast_has_free_alternative(
+    state: &GameState,
+    player: PlayerId,
+    obj: &GameObject,
+) -> bool {
+    super::functioning_abilities::game_active_statics(state).any(|(source, def)| {
+        let (frequency, used) = match &def.mode {
+            StaticMode::CastWithAlternativeCost {
+                cost: AbilityCost::Mana { cost },
+                frequency,
+                ..
+            } if cost.is_without_paying_mana() => {
+                (frequency, &state.alt_cost_grant_permissions_used)
+            }
+            StaticMode::CastFromHandFree {
+                frequency,
+                origin: CastFreeOrigin::DefaultCastPermission,
+            } if source.controller == player => (frequency, &state.hand_cast_free_permissions_used),
+            _ => return false,
+        };
+        (frequency.is_unlimited() || !used.contains(&source.id))
+            && def.affected.as_ref().is_none_or(|filter| {
+                super::filter::spell_object_matches_filter_from_state_for(
+                    state,
+                    obj,
+                    Zone::Graveyard,
+                    player,
+                    filter,
+                    source.id,
+                    &state.all_creature_types,
+                    false,
+                )
+            })
+    })
+}
+
 /// CR 118.6 + CR 601.2h: whether this cast would pay a mana cost the card
 /// doesn't have. A normal-cost grant (`NormalCost` provenance, or a stored
 /// `SelfManaCost`) restates the card's printed cost, which for a card with no
@@ -4941,10 +4982,9 @@ pub(super) fn cast_has_elected_alternative_cost(
 /// excluded here. Methods with their own alternative cost never elect this
 /// slot (`selected_object_cast_permission_index`).
 ///
-/// From a graveyard, a permission (CR 601.2f), retrace (CR 702.81a), jump-start
-/// (CR 702.133a) and aftermath (CR 702.127a) replace no mana cost, so their
-/// casts pay the printed one. Adventure isn't listed: Lindblum, Industrial
-/// Regency has no mana cost, but its Adventure has its own.
+/// From a graveyard, a permission (CR 601.2f), retrace (CR 702.81a) and
+/// jump-start (CR 702.133a) replace no mana cost, so their casts pay the printed
+/// one.
 pub(super) fn cast_pays_nonexistent_printed_cost(
     state: &GameState,
     player: PlayerId,
@@ -4961,11 +5001,12 @@ pub(super) fn cast_pays_nonexistent_printed_cost(
                 | CastingVariant::GraveyardPermission { .. }
                 | CastingVariant::Retrace
                 | CastingVariant::JumpStart
-                | CastingVariant::Aftermath
         ),
         Zone::Library | Zone::Battlefield | Zone::Stack | Zone::Exile => false,
     };
-    let pays_missing_cost = method_pays_printed_cost && matches!(obj.mana_cost, ManaCost::NoCost);
+    let pays_missing_cost = method_pays_printed_cost
+        && matches!(obj.mana_cost, ManaCost::NoCost)
+        && !(origin == Zone::Graveyard && graveyard_cast_has_free_alternative(state, player, obj));
     if casting_permission_index.is_none() && pays_missing_cost {
         return !unlimited_hand_cast_free_applies(state, player, obj, casting_variant)
             && !next_spell_without_paying_applies(state, player, obj.id, casting_variant);
@@ -11754,7 +11795,7 @@ fn casting_candidates(
 /// CR 113.2c + CR 601.2b: one candidate per distinct keyword instance of an
 /// instance-elected method (each instance is its own alternative cost); every
 /// other method stays one plain candidate. An instance whose cost can't be
-/// paid (CR 118.6) or read (an unparsed escape with no residual) offers nothing.
+/// read (an unparsed escape with no residual) offers nothing.
 fn instance_candidates(
     state: &GameState,
     object_id: ObjectId,
@@ -11766,10 +11807,11 @@ fn instance_candidates(
             |variant| match super::keywords::instance_elected_kind(variant) {
                 Some(kind) => super::keywords::effective_keyword_instances(state, object_id, kind)
                     .into_iter()
-                    .filter(|keyword| {
-                        super::keywords::alternative_cost_instance_is_payable(
-                            state, object_id, keyword,
-                        )
+                    .filter(|keyword| match variant {
+                        CastingVariant::Escape => {
+                            super::keywords::escape_data_of(state, object_id, keyword).is_some()
+                        }
+                        _ => true,
                     })
                     .map(|keyword| CastingCandidate::keyed(variant, keyword))
                     .collect(),

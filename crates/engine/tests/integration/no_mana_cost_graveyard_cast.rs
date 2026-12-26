@@ -24,6 +24,7 @@ const BLOOM: &str = "Lotus Bloom";
 const VISION: &str = "Ancestral Vision";
 const LOTUS: &str = "Black Lotus";
 const DIVINATION: &str = "Divination";
+const ASMOR: &str = "Asmoranomardicadaistinaculdacar";
 
 /// P0's precombat main phase with the named real cards added, each player with
 /// a five-card library below them, and no mana in the pools.
@@ -135,6 +136,23 @@ fn settle(r: &mut GameRunner, target: Option<TargetRef>) {
     panic!("the stack didn't empty");
 }
 
+/// Careful Study is cast and `cards` are discarded to it.
+fn discard_to_careful_study(r: &mut GameRunner, study: ObjectId, cards: &[ObjectId]) {
+    fund(r, "U");
+    cast(r, study).expect("Careful Study is cast");
+    while matches!(r.state().waiting_for, WaitingFor::Priority { .. }) {
+        r.act(GameAction::PassPriority).expect("priority passes");
+    }
+    assert!(matches!(
+        r.state().waiting_for,
+        WaitingFor::DiscardChoice { player: P0, .. }
+    ));
+    let cards = cards.to_vec();
+    r.act(GameAction::SelectCards { cards })
+        .expect("the cards are discarded");
+    settle(r, None);
+}
+
 /// P0 has `source` on the battlefield, a land in hand, and `refused`,
 /// `control` and three Ornithopters in the graveyard: `control` is castable
 /// and each `refused` is refused.
@@ -199,7 +217,7 @@ fn underworld_breach_opens_no_free_cast_from_the_graveyard() {
     let (mut r, ids) = board(&[
         (P0, "Underworld Breach", Zone::Battlefield),
         (P0, "World War Hulk", Zone::Hand),
-        (P0, "Asmoranomardicadaistinaculdacar", Zone::Graveyard),
+        (P0, ASMOR, Zone::Graveyard),
         (P0, "Grizzly Bears", Zone::Hand),
         (P0, "Ornithopter", Zone::Graveyard),
         (P0, "Ornithopter", Zone::Graveyard),
@@ -215,15 +233,136 @@ fn underworld_breach_opens_no_free_cast_from_the_graveyard() {
     assert_eq!(r.state().objects[&ids[3]].zone, Zone::Battlefield);
 }
 
+/// CR 118.6a + CR 118.9a: a permission or retrace leaves the mana cost in place,
+/// so World War Hulk's free cast replaces it.
+#[test]
+fn world_war_hulk_casts_a_card_with_no_mana_cost_for_free() {
+    for permission in ["Lurrus of the Dream-Den", "Six"] {
+        let (mut r, ids) = board(&[
+            (P0, permission, Zone::Battlefield),
+            (P0, "World War Hulk", Zone::Hand),
+            (P0, ASMOR, Zone::Graveyard),
+            (P0, "Forest", Zone::Hand),
+        ]);
+        assert_refused(&mut r, ids[2]);
+        fund(&mut r, "GGCCC");
+        cast(&mut r, ids[1]).expect("World War Hulk is cast");
+        settle(&mut r, None);
+        assert_eq!(pool(&r), 0);
+        assert_castable(&mut r, ids[2]);
+        let forest_zone = match permission {
+            "Six" => Zone::Graveyard,
+            _ => Zone::Hand,
+        };
+        assert_eq!(r.state().objects[&ids[3]].zone, forest_zone, "{permission}");
+        settle(&mut r, None);
+        assert_eq!(r.state().objects[&ids[2]].zone, Zone::Battlefield);
+    }
+}
+
+/// CR 118.6a: As Foretold's {0} or Fires of Invention's free cast may be paid
+/// instead, so this cast is legal.
+#[test]
+fn a_free_alternative_cost_keeps_the_graveyard_cast() {
+    for other in ["As Foretold", "Fires of Invention"] {
+        let (mut r, ids) = board(&[
+            (P0, "Lurrus of the Dream-Den", Zone::Battlefield),
+            (P0, other, Zone::Battlefield),
+            (P0, BLOOM, Zone::Graveyard),
+        ]);
+        assert_castable(&mut r, ids[2]);
+        settle(&mut r, None);
+        assert_eq!(
+            r.state().objects[&ids[2]].zone,
+            Zone::Battlefield,
+            "{other}"
+        );
+    }
+}
+
+/// CR 118.9a: As Foretold's cost can't replace an unpayable escape, flashback or
+/// harmonize cost.
+#[test]
+fn as_foretold_replaces_no_unpayable_alternative_cost() {
+    const OTHER: &str = "As Foretold";
+    for (granter, card) in [
+        ("Underworld Breach", BLOOM),
+        ("Lier, Disciple of the Drowned", VISION),
+    ] {
+        let mut cards = vec![
+            (P0, granter, Zone::Battlefield),
+            (P0, OTHER, Zone::Battlefield),
+            (P0, card, Zone::Graveyard),
+        ];
+        cards.extend(["Ornithopter"; 3].map(|name| (P0, name, Zone::Graveyard)));
+        let (mut r, ids) = board(&cards);
+        assert_refused(&mut r, ids[2]);
+    }
+    granted_by_mage(
+        "Snapcaster Mage",
+        "UC",
+        OTHER,
+        VISION,
+        KeywordKind::Flashback,
+    );
+    granted_by_mage(
+        "Songcrafter Mage",
+        "GUR",
+        OTHER,
+        VISION,
+        KeywordKind::Harmonize,
+    );
+}
+
+/// CR 118.6a: an alternative cost with something to pay, for a cast from the
+/// hand, or for another player's cast doesn't make this cast free.
+#[test]
+fn another_alternative_cost_makes_no_graveyard_cast_free() {
+    for (player, other) in [
+        (P0, "Fist of Suns"),
+        (P0, "Omniscience"),
+        (P1, "As Foretold"),
+        (P1, "Fires of Invention"),
+    ] {
+        let (mut r, ids) = board(&[
+            (P0, "Lurrus of the Dream-Den", Zone::Battlefield),
+            (player, other, Zone::Battlefield),
+            (P0, BLOOM, Zone::Graveyard),
+        ]);
+        assert_refused(&mut r, ids[2]);
+    }
+}
+
+/// CR 118.9: As Foretold's cost can be paid once each turn.
+#[test]
+fn as_foretold_used_this_turn_changes_nothing() {
+    let (mut r, ids) = board(&[
+        (P0, "Lurrus of the Dream-Den", Zone::Battlefield),
+        (P0, "As Foretold", Zone::Battlefield),
+        (P0, BLOOM, Zone::Graveyard),
+        (P0, VISION, Zone::Hand),
+    ]);
+    assert_control(&r, ids[2]);
+    cast(&mut r, ids[3]).expect("As Foretold pays for Ancestral Vision");
+    settle(&mut r, Some(TargetRef::Player(P0)));
+    assert_eq!(r.state().objects[&ids[3]].zone, Zone::Graveyard);
+    assert_refused(&mut r, ids[2]);
+}
+
 /// CR 702.34a: the granted flashback cost is the card's mana cost.
 #[test]
 fn lier_does_not_flash_back_a_card_with_no_mana_cost() {
     assert_static("Lier, Disciple of the Drowned", &[VISION], DIVINATION);
 }
 
-/// `mage`, cast for `mana`, gives its keyword to `card` in the graveyard.
-fn granted_by_mage(mage: &str, mana: &str, card: &str, keyword: KeywordKind) {
-    let (mut r, ids) = board(&[(P0, card, Zone::Graveyard), (P0, mage, Zone::Hand)]);
+/// `mage`, cast for `mana` beside `other`, gives its keyword to `card` in the
+/// graveyard.
+fn granted_by_mage(mage: &str, mana: &str, other: &str, card: &str, keyword: KeywordKind) {
+    let (mut r, ids) = board(&[
+        (P0, card, Zone::Graveyard),
+        (P0, mage, Zone::Hand),
+        (P0, other, Zone::Battlefield),
+    ]);
     fund(&mut r, mana);
     cast(&mut r, ids[1]).expect("the Mage is cast");
     settle(&mut r, Some(TargetRef::Object(ids[0])));
@@ -243,7 +382,13 @@ fn granted_by_mage(mage: &str, mana: &str, card: &str, keyword: KeywordKind) {
 #[test]
 fn snapcaster_mage_does_not_flash_back_a_card_with_no_mana_cost() {
     for card in [DIVINATION, VISION] {
-        granted_by_mage("Snapcaster Mage", "UC", card, KeywordKind::Flashback);
+        granted_by_mage(
+            "Snapcaster Mage",
+            "UC",
+            "Forest",
+            card,
+            KeywordKind::Flashback,
+        );
     }
 }
 
@@ -251,7 +396,13 @@ fn snapcaster_mage_does_not_flash_back_a_card_with_no_mana_cost() {
 #[test]
 fn songcrafter_mage_does_not_harmonize_a_card_with_no_mana_cost() {
     for card in [DIVINATION, VISION] {
-        granted_by_mage("Songcrafter Mage", "GUR", card, KeywordKind::Harmonize);
+        granted_by_mage(
+            "Songcrafter Mage",
+            "GUR",
+            "Forest",
+            card,
+            KeywordKind::Harmonize,
+        );
     }
 }
 
@@ -265,19 +416,8 @@ fn green_goblin_does_not_mayhem_a_card_with_no_mana_cost() {
         (P0, BLOOM, Zone::Hand),
         (P0, LOTUS, Zone::Hand),
     ]);
-    fund(&mut r, "UCC");
-    cast(&mut r, ids[1]).expect("Careful Study is cast");
-    while matches!(r.state().waiting_for, WaitingFor::Priority { .. }) {
-        r.act(GameAction::PassPriority).expect("priority passes");
-    }
-    assert!(matches!(
-        r.state().waiting_for,
-        WaitingFor::DiscardChoice { player: P0, .. }
-    ));
-    let cards = ids[2..].to_vec();
-    r.act(GameAction::SelectCards { cards })
-        .expect("Lotus Bloom and Black Lotus are discarded");
-    settle(&mut r, None);
+    discard_to_careful_study(&mut r, ids[1], &ids[2..]);
+    fund(&mut r, "CC");
     assert_control(&r, ids[3]);
     assert_refused(&mut r, ids[2]);
 }
@@ -339,8 +479,12 @@ fn filigree_racer_does_not_jump_start_a_card_with_no_mana_cost() {
             (P0, "Memnite", Zone::Battlefield),
             (P0, "Forest", Zone::Hand),
             (P0, card, Zone::Graveyard),
+            (P0, "Lathnu Hellion", Zone::Hand),
         ]);
-        r.state_mut().players[0].energy = 2;
+        fund(&mut r, "RCC");
+        cast(&mut r, ids[4]).expect("Lathnu Hellion is cast");
+        settle(&mut r, None);
+        assert_eq!(r.state().players[0].energy, 2);
         for creature_ids in [vec![], vec![ids[1]]] {
             r.act(GameAction::CrewVehicle {
                 vehicle_id: ids[0],
@@ -409,6 +553,36 @@ fn the_fugitive_doctors_flashback_stays_payable_beside_liers() {
         assert_eq!(r.state().players[0].hand.len(), hand + 3);
         assert_eq!(r.state().objects[&vision].zone, Zone::Exile);
     }
+}
+
+/// CR 113.2c + CR 118.9a: of two escape instances, only the one with a payable
+/// cost casts the card.
+#[test]
+fn the_grim_captains_locker_escape_stays_payable_beside_underworld_breachs() {
+    let mut cards = vec![
+        (P0, "The Grim Captain's Locker", Zone::Battlefield),
+        (P0, "Underworld Breach", Zone::Battlefield),
+        (P0, ASMOR, Zone::Graveyard),
+    ];
+    cards.extend(["Ornithopter"; 5].map(|name| (P0, name, Zone::Graveyard)));
+    let (mut r, ids) = board(&cards);
+    assert_refused(&mut r, ids[2]);
+    r.activate(ids[0], 1).resolve();
+    let instances = effective_keyword_instances(r.state(), ids[2], KeywordKind::Escape);
+    assert_eq!(instances.len(), 2, "{instances:?}");
+    assert!(!offered(&r, ids[2]), "nothing pays {{3}}{{B}}");
+    fund(&mut r, "BCCC");
+    assert_castable(&mut r, ids[2]);
+    let WaitingFor::PayCost { choices, count, .. } = r.state().waiting_for.clone() else {
+        panic!("the escape cost exiles cards: {:?}", r.state().waiting_for);
+    };
+    assert_eq!(count, 4, "the Locker's escape exiles four cards");
+    let cards = choices.into_iter().take(count).collect();
+    r.act(GameAction::SelectCards { cards })
+        .expect("four cards are exiled");
+    settle(&mut r, None);
+    assert_eq!(pool(&r), 0, "{{3}}{{B}} is paid");
+    assert_eq!(r.state().objects[&ids[2]].zone, Zone::Battlefield);
 }
 
 /// CR 118.6a: "without paying its mana cost" may be paid instead.
