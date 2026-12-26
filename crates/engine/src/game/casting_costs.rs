@@ -17687,9 +17687,9 @@ fn pay_additional_cost_with_source(
             let Some(cost) =
                 super::keywords::effective_keyword_mana_cost(state, pending.object_id, keyword)
             else {
-                // CR 118.9: `effective_keyword_mana_cost` returns `None` only as
-                // the documented defensive refusal that surfaces a misparse
-                // (see `keywords::effective_keyword_mana_cost`). Defaulting to
+                // CR 118.9: `effective_keyword_mana_cost` returns `None` only for
+                // a misparse or an unpayable cost (CR 118.6, see
+                // `keywords::effective_keyword_mana_cost`). Defaulting to
                 // `{0}` (a free cast) inverts the contract and silently miscosted
                 // the spell. Abort instead, matching the during-resolution path's
                 // refusal semantics in `cast_from_zone::complete_hand_pick_cast_from_zone`.

@@ -5032,8 +5032,9 @@ pub(super) fn cast_pays_nonexistent_printed_cost(
                         ManaCost::NoCost
                     )
             }
-            // CR 701.17c: a paid play permission on a card that was milled
-            // (Ark of Hunger) stays with it in the graveyard.
+            // CR 118.6 + CR 601.2f: a paid play permission on a card that is in
+            // the graveyard (Ark of Hunger's milled card, CR 701.17c) leaves the
+            // printed mana cost in place.
             crate::types::ability::CastingPermission::PlayFromExile { .. } => {
                 origin == Zone::Graveyard
                     && pays_missing_cost
@@ -10879,8 +10880,9 @@ pub fn current_casting_variant_choice_options(
 /// CR 601.2b + CR 601.2f: the cast an unannounced `CastSpell` of `object_id`
 /// priced before casts announced a keyword instance: the casting method the
 /// preparation precedence picks, with each instance-elected method at its
-/// single-instance reader's instance (the latest applied grant). Read-only;
-/// AI reach prices its first, baseline pass from it.
+/// single-instance reader's instance (the latest applied grant, or the latest
+/// one with a payable cost when that one's cost is unpayable). Read-only; AI
+/// reach prices its first, baseline pass from it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DefaultCastElection {
     pub variant: CastingVariant,

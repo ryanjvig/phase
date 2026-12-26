@@ -345,8 +345,8 @@ pub fn effective_mayhem_cost(state: &GameState, object_id: ObjectId) -> Option<M
 /// hand without foretell has foretell. Its foretell cost is equal to its mana
 /// cost reduced by {2}.") in addition to a printed Foretell keyword. Resolves the
 /// placeholder cost (`SelfManaCost` / `SelfManaCostReduced`) against the card's
-/// own printed mana cost via `resolve_keyword_mana_cost`, mirroring
-/// `effective_mayhem_cost`.
+/// own printed mana cost via `resolve_keyword_mana_cost`. Unlike
+/// `effective_mayhem_cost`, it doesn't refuse an unpayable cost.
 pub fn effective_foretell_cost(state: &GameState, object_id: ObjectId) -> Option<ManaCost> {
     // CR 702.143a + CR 113.6b: single authority (mirrors effective_mayhem/harmonize/
     // sneak). effective_keyword_for_object routes battlefield->obj.keywords, else->the
@@ -441,7 +441,8 @@ pub(super) fn effective_suspend_x_floor(
 /// cost is a single `ManaCost` to that cost on `object_id`. Returns `None` for
 /// kinds whose cost is not a single `ManaCost` (Flashback non-mana, Escape
 /// compound) — the parser never emits those, so a `None` here is a defensive
-/// refusal that surfaces a misparse rather than silently miscosting.
+/// refusal that surfaces a misparse rather than silently miscosting. A harmonize
+/// or mayhem cost equal to a missing mana cost is `None` too (CR 118.6).
 pub fn effective_keyword_mana_cost(
     state: &GameState,
     object_id: ObjectId,
