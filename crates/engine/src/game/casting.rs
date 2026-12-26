@@ -29462,6 +29462,12 @@ pub(super) fn tap_cost_with_symbols_left_to_life(
     let mut flushed = state.clone();
     super::layers::flush_layers(&mut flushed);
     let spell_meta = build_spell_meta(&flushed, player, source_id)?;
+    let context = PaymentContext::Spell(&spell_meta);
+    let life_before_taps = super::life_costs::max_phyrexian_life_payments_for_payment(
+        &flushed,
+        player,
+        Some(&context),
+    );
     // The Phyrexian symbols of a printed cost are all the same, so only their number counts.
     (1..=symbols)
         .map(|paid_with_life| {
@@ -29472,7 +29478,6 @@ pub(super) fn tap_cost_with_symbols_left_to_life(
         })
         .find(|(paid_with_life, tap_cost)| {
             let mut tapped = flushed.clone();
-            let context = PaymentContext::Spell(&spell_meta);
             let payable = can_pay_mana_cost_after_auto_tap_with_context_in_place(
                 &mut tapped,
                 player,
@@ -29491,9 +29496,10 @@ pub(super) fn tap_cost_with_symbols_left_to_life(
                     Some(&context),
                 ),
             );
-            // CR 119.4: the life that is left after the taps. The payment taps for
-            // `tap_cost` again once the player has chosen life, so mana alone must pay it.
+            // CR 119.4: the choice of life is checked before the taps, and the life is paid
+            // after them. The payment then taps for `tap_cost`, so mana alone must pay it.
             payable
+                && *paid_with_life <= life_before_taps as usize
                 && *paid_with_life <= permissions.max_life as usize
                 && tapped.players.iter().any(|payer| {
                     payer.id == player
@@ -30407,12 +30413,15 @@ fn can_feasibly_pay_mana_cost_without_x_with_probe(
         probe,
         PausedManaPayment::Resumable,
         super::mana_sources::CapacityUse::Castability,
-    )
+    ) || source_id.is_some_and(|sid| {
+        tap_cost_with_symbols_left_to_life(state, player, sid, cost, probe).is_some()
+    })
 }
 
 /// CR 601.2f + CR 601.2g-h: [`can_feasibly_pay_mana_cost`] with the paused-Auto
 /// capability explicit (`Unresumable` doesn't count a paused Auto preview as a
-/// payment) and the manual route's capacity estimate named by `capacity_use`.
+/// payment) and the manual route's capacity estimate named by `capacity_use`. It doesn't
+/// count a payment that [`tap_cost_with_symbols_left_to_life`] finds.
 pub(super) fn can_feasibly_pay_mana_cost_with_options(
     state: &GameState,
     player: PlayerId,
@@ -30479,9 +30488,6 @@ fn feasibly_payable_without_x(
 
     manual_mana_payment_route(state, player, source_id, cost, probe, capacity_use)
         == ManualPaymentRoute::Feasible
-        || source_id.is_some_and(|sid| {
-            tap_cost_with_symbols_left_to_life(state, player, sid, cost, probe).is_some()
-        })
 }
 
 /// CR 601.2h: The unpaid part of `cost` once the caster's floating mana is

@@ -22639,7 +22639,16 @@ fn sacrificial_tap_sources_to_keep(
     );
     // CR 605.4a: count the triggered mana the live payment receives.
     super::triggers::settle_echo_bonuses_for_preview(&mut simulated, &events);
-    if super::casting::can_feasibly_pay_mana_cost(&simulated, player, Some(source_id), cost) {
+    // This entry doesn't count Phyrexian symbols left to life: while there is a source to
+    // sacrifice, the player chooses between it and the life.
+    if super::casting::can_feasibly_pay_mana_cost_with_options(
+        &simulated,
+        player,
+        Some(source_id),
+        cost,
+        super::casting::PausedManaPayment::Resumable,
+        mana_sources::CapacityUse::Castability,
+    ) {
         return HashSet::new();
     }
     mana_sources::activatable_mana_source_selections(state, player)
@@ -27430,6 +27439,11 @@ pub(super) fn maybe_pause_for_phyrexian_choice(
         let tap_cost = super::casting::tap_cost_with_symbols_left_to_life(
             state, player, source_id, cost, None,
         );
+        if tap_cost.is_some() {
+            // CR 613.1f: `tap_cost` was found with the layers up to date, so tap that way
+            // too: a mana ability can come from another permanent (Sachi, Daughter of Seshiro).
+            super::layers::flush_layers(&mut preview);
+        }
         auto_tap_mana_sources_with_context_and_resume(
             &mut preview,
             player,

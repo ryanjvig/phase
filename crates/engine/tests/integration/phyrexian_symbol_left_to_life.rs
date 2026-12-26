@@ -216,35 +216,17 @@ fn life_the_source_costs_does_not_pay_for_symbols() {
 }
 
 #[test]
-fn a_manual_or_sacrificial_payment_keeps_its_smaller_life_cost() {
-    // Birds of Paradise makes the {U} and the Wastes the {3}; Krark-Clan Ironworks
-    // ("Sacrifice an artifact: Add {C}{C}.") makes mana for the filter source.
-    // Both need the player, so the payment may not settle for life by itself.
-    for (spell, permanents, life) in [
-        (
-            "Phyrexian Metamorph",
-            &[
-                "Wastes",
-                "Wastes",
-                "Wastes",
-                "Birds of Paradise",
-                "Celestial Prism",
-            ][..],
-            0,
-        ),
-        (
-            "Phyrexian Metamorph",
-            &[
-                "Mana Crypt",
-                "Talon Gates of Madara",
-                "Krark-Clan Ironworks",
-            ],
-            0,
-        ),
-        ("Dismember", &["Prismatic Lens", "Krark-Clan Ironworks"], 2),
+fn a_source_to_sacrifice_costs_no_more_life_than_before() {
+    // The player chooses what to sacrifice, so auto-tap may not settle for life first.
+    // Each source makes mana equal to the mana value of what it sacrifices: Soldevi Adnate
+    // can sacrifice itself, Priest of Yawgmoth the Lens, and Red Priest of Yawgmoth itself.
+    for (permanents, life) in [
+        (["Soldevi Adnate", "Talon Gates of Madara"], 0),
+        (["Priest of Yawgmoth", "Prismatic Lens"], 0),
+        (["Red Priest of Yawgmoth", "Shimmering Grotto"], 2),
     ] {
-        let board = board(spell, permanents, 20);
-        assert_eq!(board.least_life(), Some(life), "{spell}: {permanents:?}");
+        let board = board("Dismember", &permanents, 20);
+        assert_eq!(board.least_life(), Some(life), "{permanents:?}");
     }
 }
 
@@ -266,6 +248,27 @@ fn an_offered_spell_can_be_completed() {
             &["Celestial Prism", "Talon Gates of Madara"],
             3,
             None,
+        ),
+        // Pristine Talisman: "{T}: Add {C}. You gain 1 life." The choice of life is checked
+        // before that life is gained; at 3 life, 2 are paid and 1 is gained.
+        (
+            "Phyrexian Metamorph",
+            &["Pristine Talisman", "Prismatic Lens", "Wastes"],
+            1,
+            None,
+        ),
+        (
+            "Phyrexian Metamorph",
+            &["Pristine Talisman", "Prismatic Lens", "Wastes"],
+            3,
+            Some(1),
+        ),
+        // Sachi's own static ability gives it "{T}: Add {G}{G}."
+        (
+            "Phyrexian Metamorph",
+            &["Sachi, Daughter of Seshiro", "Prismatic Lens"],
+            20,
+            Some(2),
         ),
         // {2}{G}{G/U/P}{U} (CR 107.4f).
         (
