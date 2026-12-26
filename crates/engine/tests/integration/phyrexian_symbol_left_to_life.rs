@@ -11,7 +11,7 @@ use engine::ai_support::legal_actions;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::actions::GameAction;
-use engine::types::game_state::{ShardChoice, WaitingFor};
+use engine::types::game_state::{PayCostKind, ShardChoice, ShardOptions, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
@@ -20,6 +20,7 @@ use engine::types::TargetRef;
 use crate::support::shared_card_db;
 
 use ShardChoice::{PayLife, PayMana};
+use ShardOptions::{LifeOnly, ManaOrLife};
 
 struct Board {
     runner: GameRunner,
@@ -67,52 +68,87 @@ impl Board {
         )
     }
 
-    /// Casts the offered spell with automatic payment, paying its life-payable
-    /// symbols as `choices` says. The prompt for them must come exactly once.
-    /// Returns the life paid.
-    fn cast(&mut self, choices: &[ShardChoice]) -> i32 {
-        let before = self.runner.life(P0);
+    /// P0's life and mana, and the permanents that are tapped.
+    fn resources(&self) -> (i32, usize, Vec<ObjectId>) {
+        let state = self.runner.state();
+        let tapped = state.battlefield.iter().copied();
+        (
+            self.runner.life(P0),
+            state.players[0].mana_pool.total(),
+            tapped.filter(|id| state.objects[id].tapped).collect(),
+        )
+    }
+
+    fn permanents_named(&self, name: &str) -> usize {
+        let state = self.runner.state();
+        let permanents = state.battlefield.iter();
+        permanents
+            .filter(|id| state.objects[*id].name == name)
+            .count()
+    }
+
+    /// Answers a prompt with an action that is offered there.
+    fn answer(&mut self, answer: GameAction) {
+        assert!(
+            legal_actions(self.runner.state()).contains(&answer),
+            "{answer:?} is offered at {:?}",
+            self.runner.state().waiting_for
+        );
+        self.runner.act(answer).expect("the answer is legal");
+    }
+
+    /// Casts the offered spell with automatic payment up to the prompt for its
+    /// life-payable symbols, which must show `options` before anything is paid. A
+    /// sacrifice takes the last permanent that P0 can sacrifice.
+    fn cast_to_prompt(&mut self, options: &[ShardOptions]) {
+        let before = self.resources();
         let offer = self.offer().expect("the spell is offered");
-        let mut waiting = self
-            .runner
-            .act(offer)
-            .expect("the offer is legal")
-            .waiting_for;
-        let mut prompts = 0;
-        for _ in 0..4 {
-            let answer = match &waiting {
-                WaitingFor::Priority { .. } => break,
+        self.runner.act(offer).expect("the offer is legal");
+        for _ in 0..3 {
+            let answer = match &self.runner.state().waiting_for {
                 WaitingFor::TargetSelection { player: P0, .. } => GameAction::ChooseTarget {
                     target: Some(TargetRef::Object(self.creature)),
                 },
-                WaitingFor::PhyrexianPayment {
-                    player: P0, shards, ..
-                } => {
-                    prompts += 1;
-                    assert_eq!(shards.len(), choices.len(), "{shards:?}");
-                    GameAction::SubmitPhyrexianChoices {
-                        choices: choices.to_vec(),
-                    }
-                }
-                other => panic!("unexpected prompt while casting: {other:?}"),
+                WaitingFor::PayCost {
+                    player: P0,
+                    kind: PayCostKind::Sacrifice,
+                    choices,
+                    count: 1,
+                    ..
+                } => GameAction::SelectCards {
+                    cards: choices.last().copied().into_iter().collect(),
+                },
+                _ => break,
             };
-            assert!(
-                legal_actions(self.runner.state()).contains(&answer),
-                "{answer:?} is offered at {waiting:?}"
-            );
-            waiting = self
-                .runner
-                .act(answer)
-                .expect("the answer is legal")
-                .waiting_for;
+            self.answer(answer);
         }
+        let WaitingFor::PhyrexianPayment {
+            player: P0, shards, ..
+        } = &self.runner.state().waiting_for
+        else {
+            panic!("unexpected prompt: {:?}", self.runner.state().waiting_for);
+        };
+        let shown: Vec<_> = shards.iter().map(|shard| shard.options).collect();
+        assert_eq!(shown, options);
+        assert_eq!(self.resources(), before, "nothing is paid at the prompt");
+    }
+
+    /// Casts the offered spell, paying its life-payable symbols as `choices` says at a
+    /// prompt that shows `options`. Returns the life paid.
+    fn cast(&mut self, options: &[ShardOptions], choices: &[ShardChoice]) -> i32 {
+        let before = self.runner.life(P0);
+        self.cast_to_prompt(options);
+        self.answer(GameAction::SubmitPhyrexianChoices {
+            choices: choices.to_vec(),
+        });
+        let state = self.runner.state();
         assert!(
-            matches!(waiting, WaitingFor::Priority { .. }),
-            "{waiting:?}"
+            matches!(state.waiting_for, WaitingFor::Priority { player: P0 }),
+            "{:?}",
+            state.waiting_for
         );
-        assert_eq!(prompts, 1, "one prompt for the life-payable symbols");
         assert_eq!(
-            self.runner.state().objects[&self.spell].zone,
+            state.objects[&self.spell].zone,
             Zone::Stack,
             "the spell is cast"
         );
@@ -167,21 +203,47 @@ fn metamorph_is_cast_with_life_beside_a_filter_source() {
         &["Mana Crypt", "Wastes"],
     ] {
         let mut board = board("Phyrexian Metamorph", permanents, 20);
-        assert_eq!(board.cast(&[PayLife]), 2, "{permanents:?}");
+        assert_eq!(board.cast(&[LifeOnly], &[PayLife]), 2, "{permanents:?}");
     }
+}
+
+#[test]
+fn canceling_at_the_prompt_takes_the_spell_back() {
+    let sources = ["Mana Crypt", "Talon Gates of Madara"];
+    let mut board = board("Phyrexian Metamorph", &sources, 20);
+    let before = board.resources();
+    board.cast_to_prompt(&[LifeOnly]);
+    board.answer(GameAction::CancelCast);
+    let state = board.runner.state();
+    assert!(matches!(
+        state.waiting_for,
+        WaitingFor::Priority { player: P0 }
+    ));
+    assert_eq!(state.objects[&board.spell].zone, Zone::Hand);
+    assert!(state.stack.is_empty());
+    assert_eq!(board.resources(), before);
+    // It can be cast again.
+    assert_eq!(board.cast(&[LifeOnly], &[PayLife]), 2);
 }
 
 #[test]
 fn dismember_leaves_one_or_both_symbols_to_life() {
     // {1}{B/P}{B/P}: Prismatic Lens alone pays {1}. At 3 life only one {B/P} can be
     // paid with life, and the Swamp pays the other.
-    for (permanents, life, choices, paid) in [
-        (&["Prismatic Lens"][..], 20, [PayLife, PayLife], 4),
-        (&["Prismatic Lens", "Swamp"], 3, [PayLife, PayMana], 2),
-        (&["Unknown Shores", "Swamp"], 3, [PayLife, PayMana], 2),
+    let (either, mixed) = ([ManaOrLife, ManaOrLife], [PayLife, PayMana]);
+    for (permanents, life, options, choices, paid) in [
+        (
+            &["Prismatic Lens"][..],
+            20,
+            [LifeOnly, LifeOnly],
+            [PayLife, PayLife],
+            4,
+        ),
+        (&["Prismatic Lens", "Swamp"], 3, either, mixed, 2),
+        (&["Unknown Shores", "Swamp"], 3, either, mixed, 2),
     ] {
         let mut board = board("Dismember", permanents, life);
-        assert_eq!(board.cast(&choices), paid, "{permanents:?}");
+        assert_eq!(board.cast(&options, &choices), paid, "{permanents:?}");
     }
 }
 
@@ -193,7 +255,7 @@ fn a_symbol_the_sources_can_pay_costs_no_life() {
         &["Mana Crypt", "Sol Ring", "Talon Gates of Madara"],
         20,
     );
-    assert_eq!(metamorph.cast(&[PayMana]), 0);
+    assert_eq!(metamorph.cast(&[ManaOrLife], &[PayMana]), 0);
     // Apostle's Blessing is {1}{W/P}: {1} from the Birds, {W} from the Plains.
     let blessing = board("Apostle's Blessing", &["Birds of Paradise", "Plains"], 20);
     assert_eq!(blessing.least_life(), Some(0));
@@ -237,6 +299,18 @@ fn a_source_to_sacrifice_costs_no_more_life_than_before() {
         let board = board("Dismember", &permanents, 20);
         assert_eq!(board.least_life(), Some(life), "{permanents:?}");
     }
+}
+
+#[test]
+fn a_sacrifice_ability_that_cannot_be_paid_for_is_no_choice() {
+    // Terrarion: "{2}, {T}, Sacrifice this artifact: Add two mana in any combination of
+    // colors." The Lens makes one mana.
+    let sources = ["Prismatic Lens", "Terrarion"];
+    let mut board = board("Dismember", &sources, 20);
+    assert_eq!(board.cast(&[LifeOnly, LifeOnly], &[PayLife, PayLife]), 4);
+    assert_eq!(board.permanents_named("Terrarion"), 1);
+    let (_, _, tapped) = board.resources();
+    assert_eq!(tapped.len(), 1, "only the Lens");
 }
 
 #[test]
@@ -313,4 +387,18 @@ fn a_spell_that_escapes_is_paid_with_life_too() {
         let board = board_with_spell_in(Zone::Graveyard, "Phyrexian Metamorph", &permanents, 20);
         assert_eq!(board.least_life(), Some(2), "{permanents:?}");
     }
+}
+
+#[test]
+fn a_black_symbol_paid_with_life_needs_no_mana() {
+    // K'rrik, Son of Yawgmoth: "For each {B} in a cost, you may pay 2 life rather than pay
+    // that mana." Village Rites costs {B} and a creature, which is sacrificed only when the
+    // mana is paid. Mana Confluence costs 1 life, so tapping it as well would show.
+    let permanents = ["K'rrik, Son of Yawgmoth", "Mana Confluence", "Memnite"];
+    let mut board = board("Village Rites", &permanents, 20);
+    let before = board.resources();
+    assert_eq!(board.cast(&[ManaOrLife], &[PayLife]), 2);
+    assert_eq!(board.resources(), (before.0 - 2, before.1, before.2));
+    assert_eq!(board.permanents_named("Memnite"), 0, "it is sacrificed");
+    assert_eq!(board.permanents_named("K'rrik, Son of Yawgmoth"), 1);
 }

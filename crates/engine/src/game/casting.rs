@@ -29474,7 +29474,8 @@ pub fn can_pay_cost_after_auto_tap_with_probe(
 /// It is the last resort: `None` where tapping for the whole cost pays. A caster with a
 /// manual route makes the mana by hand first, as before. It doesn't cover a player who can
 /// activate a mana ability that sacrifices something without making mana for it first:
-/// what to sacrifice is that player's choice.
+/// what to sacrifice is that player's choice. The listing that says so can hold an ability
+/// whose own mana cost can't be paid (Guild Globe); the player isn't covered then either.
 pub(super) fn tap_cost_with_symbols_left_to_life(
     state: &GameState,
     player: PlayerId,
