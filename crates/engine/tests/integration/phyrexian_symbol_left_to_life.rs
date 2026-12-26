@@ -401,10 +401,10 @@ fn what_the_last_resort_leaves_out_is_never_offered_in_vain() {
     // The rules allow these casts, but the engine doesn't find them. Should they be offered
     // one day, they must also be completed.
     for (spell, permanents, life) in [
-        // Pristine Talisman gains the second life only when it is tapped.
+        // Each Pristine Talisman gains 1 life only when it is tapped: 1 + 2 - 2 leaves 1.
         (
             "Phyrexian Metamorph",
-            &["Pristine Talisman", "Prismatic Lens", "Wastes"][..],
+            &["Pristine Talisman", "Pristine Talisman", "Prismatic Lens"][..],
             1,
         ),
         // {4}{B}{B/P}: the Petal's sacrifice is the player's choice.
