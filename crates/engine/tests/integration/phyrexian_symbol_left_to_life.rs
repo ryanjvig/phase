@@ -88,6 +88,10 @@ impl Board {
                 }
                 other => panic!("unexpected prompt while casting: {other:?}"),
             };
+            assert!(
+                legal_actions(self.runner.state()).contains(&answer),
+                "{answer:?} is offered at {waiting:?}"
+            );
             waiting = self
                 .runner
                 .act(answer)
@@ -155,17 +159,15 @@ fn metamorph_is_cast_with_life_beside_a_filter_source() {
 
 #[test]
 fn dismember_leaves_only_as_many_symbols_to_life_as_needed() {
-    // {1}{B/P}{B/P}: Prismatic Lens alone pays {1}; a Swamp beside it pays one {B/P}.
-    for (permanents, choices, life) in [
-        (&["Prismatic Lens"][..], [PayLife, PayLife], 4),
-        (&["Prismatic Lens", "Swamp"], [PayMana, PayLife], 2),
-        (&["Prismatic Lens", "Swamp"], [PayLife, PayLife], 4),
-        (&["Unknown Shores", "Swamp"], [PayMana, PayLife], 2),
-        // One mana of the Ring goes through the Lens, the other pays {1}.
-        (&["Sol Ring", "Prismatic Lens"], [PayMana, PayLife], 2),
+    // {1}{B/P}{B/P}: Prismatic Lens alone pays {1}. At 3 life only one {B/P} can be
+    // paid with life, and the Swamp pays the other.
+    for (permanents, life, choices, paid) in [
+        (&["Prismatic Lens"][..], 20, [PayLife, PayLife], 4),
+        (&["Prismatic Lens", "Swamp"], 3, [PayLife, PayMana], 2),
+        (&["Unknown Shores", "Swamp"], 3, [PayLife, PayMana], 2),
     ] {
-        let mut board = board("Dismember", permanents, 20);
-        assert_eq!(board.cast(&choices), life, "{permanents:?}");
+        let mut board = board("Dismember", permanents, life);
+        assert_eq!(board.cast(&choices), paid, "{permanents:?}");
     }
 }
 
