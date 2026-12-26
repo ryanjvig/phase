@@ -2679,11 +2679,10 @@ pub struct SpellContext {
     /// pay-life alternatives).
     #[serde(default)]
     pub alternative_mana_cost_paid: bool,
-    /// CR 118.9 + CR 601.2b: When a once-per-turn grant's alternative cost was
-    /// applied to this cast (`CastWithAlternativeCost`, or `CastFromHandFree` for a
-    /// cast from a graveyard), the granting object's id — read at `finalize_cast` to
-    /// consume its per-turn slot in `GameState::alt_cost_grant_permissions_used` or
-    /// `GameState::hand_cast_free_permissions_used`. `None` for self-options and
+    /// CR 118.9 + CR 601.2b: When a `CastWithAlternativeCost { OncePerTurn }`
+    /// grant's alternative cost was applied to this cast, the granting permanent's
+    /// id — read at `finalize_cast` to consume its per-turn slot in
+    /// `GameState::alt_cost_grant_permissions_used`. `None` for self-options and
     /// `Unlimited` grants (nothing to consume).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alt_cost_grant_source: Option<ObjectId>,

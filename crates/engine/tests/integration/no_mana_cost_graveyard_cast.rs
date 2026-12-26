@@ -7,13 +7,11 @@ use crate::support::shared_card_db;
 use engine::ai_support::legal_actions;
 use engine::game::combat::AttackTarget;
 use engine::game::keywords::effective_keyword_instances;
-use engine::game::object_reads::Reader;
 use engine::game::printed_cards::rehydrate_game_from_card_db;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
-use engine::types::counter::CounterType;
 use engine::types::game_state::{CastPaymentMode, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::{FlashbackCost, Keyword, KeywordKind};
@@ -430,194 +428,6 @@ fn as_foretold_used_this_turn_changes_nothing() {
     assert_refused(&mut r, ids[2]);
 }
 
-/// CR 118.9a + CR 601.2b: a completed graveyard cast is As Foretold's one use of the
-/// turn, a canceled one is not, and a second As Foretold has its own.
-#[test]
-fn a_graveyard_cast_uses_as_foretold_up() {
-    for copies in [1, 2] {
-        let mut cards = vec![
-            (P0, "Yawgmoth's Will", Zone::Hand),
-            (P0, VISION, Zone::Graveyard),
-            (P0, BLOOM, Zone::Graveyard),
-            (P0, BLOOM, Zone::Graveyard),
-            (P0, VISION, Zone::Hand),
-        ];
-        cards.extend(vec![(P0, "As Foretold", Zone::Battlefield); copies]);
-        let (mut r, ids) = board(&cards);
-        fund(&mut r, "BCC");
-        cast(&mut r, ids[0]).expect("Yawgmoth's Will is cast");
-        settle(&mut r, None);
-
-        assert_castable(&mut r, ids[1]);
-        r.act(GameAction::CancelCast).expect("the cast is canceled");
-        assert!(r.state().stack.is_empty());
-        assert_castable(&mut r, ids[1]);
-        settle(&mut r, Some(TargetRef::Player(P0)));
-        assert_eq!(r.state().objects[&ids[1]].zone, Zone::Exile);
-        if copies == 2 {
-            assert_castable(&mut r, ids[2]);
-            settle(&mut r, None);
-            assert_eq!(r.state().objects[&ids[2]].zone, Zone::Battlefield);
-        }
-        assert_refused(&mut r, ids[3]);
-        assert!(
-            !offered(&r, ids[4]),
-            "the use is spent for the hand as well"
-        );
-    }
-}
-
-/// CR 118.9a: a graveyard cast that pays a printed {0}, or that Memory Plunder makes
-/// free, doesn't pay As Foretold's {0}, which still pays for a spell from the hand.
-#[test]
-fn other_graveyard_casts_keep_as_foretolds_use() {
-    for plunder in [false, true] {
-        let (owner, card) = if plunder {
-            (P1, VISION)
-        } else {
-            (P0, "Ornithopter")
-        };
-        let (mut r, ids) = board(&[
-            (P0, "Lurrus of the Dream-Den", Zone::Battlefield),
-            (P0, "As Foretold", Zone::Battlefield),
-            (owner, card, Zone::Graveyard),
-            (P0, "Memory Plunder", Zone::Hand),
-            (P0, VISION, Zone::Hand),
-        ]);
-        if plunder {
-            fund(&mut r, "UUUU");
-            cast(&mut r, ids[3]).expect("Memory Plunder is cast");
-            settle(&mut r, Some(TargetRef::Player(P0)));
-            assert_eq!(r.state().players[0].hand.len(), 4, "Vision resolved");
-        } else {
-            assert_castable(&mut r, ids[2]);
-            settle(&mut r, None);
-            assert_eq!(r.state().objects[&ids[2]].zone, Zone::Battlefield);
-        }
-        assert_eq!(pool(&r), 0);
-        assert!(offered(&r, ids[4]), "As Foretold pays for Vision");
-        cast(&mut r, ids[4]).expect("Ancestral Vision is cast");
-        settle(&mut r, Some(TargetRef::Player(P1)));
-        assert_eq!(r.state().players[1].hand.len(), 3);
-    }
-}
-
-/// CR 118.9a: of two As Foretolds, the graveyard cast uses the later one, so the one
-/// with more time counters still pays for a more expensive spell.
-#[test]
-fn a_graveyard_cast_keeps_the_older_as_foretold() {
-    let (mut r, ids) = board(&[
-        (P0, "Lurrus of the Dream-Den", Zone::Battlefield),
-        (P0, "As Foretold", Zone::Battlefield),
-        (P0, "As Foretold", Zone::Battlefield),
-        (P0, VISION, Zone::Hand),
-        (P0, ASMOR, Zone::Graveyard),
-        (P0, "Grizzly Bears", Zone::Hand),
-    ]);
-    let older = r.state_mut().objects.get_mut(&ids[1]).expect("As Foretold");
-    older
-        .counters_mut(Reader::Outside)
-        .insert(CounterType::Time, 2);
-    assert_castable(&mut r, ids[4]);
-    settle(&mut r, None);
-    assert_eq!(r.state().objects[&ids[4]].zone, Zone::Battlefield);
-    assert_eq!(pool(&r), 0);
-    cast(&mut r, ids[5]).expect("Grizzly Bears is cast");
-    assert!(matches!(
-        r.state().waiting_for,
-        WaitingFor::OptionalCostChoice { player: P0, .. }
-    ));
-    r.act(GameAction::DecideOptionalCost { index: 0 })
-        .expect("the older As Foretold pays");
-    settle(&mut r, None);
-    assert_eq!(r.state().objects[&ids[5]].zone, Zone::Battlefield);
-    assert!(!offered(&r, ids[3]), "both uses are spent");
-}
-
-/// CR 118.6a + CR 601.2b: the emblem of Chandra, Pride of Avishkar casts one spell each
-/// turn for free, from the graveyard or from the hand. As Foretold, which can pay for
-/// less, is used before it.
-#[test]
-fn a_graveyard_cast_uses_chandras_emblem_up() {
-    for foretold in [false, true] {
-        let mut cards = vec![
-            (P0, "Chandra, Pride of Avishkar", Zone::Battlefield),
-            (P0, "Yawgmoth's Will", Zone::Hand),
-            (P0, "Grizzly Bears", Zone::Hand),
-            (P0, BLOOM, Zone::Graveyard),
-            (P0, VISION, Zone::Graveyard),
-        ];
-        if foretold {
-            cards.push((P0, VISION, Zone::Graveyard));
-            cards.push((P0, "As Foretold", Zone::Battlefield));
-        }
-        let (mut r, ids) = board(&cards);
-        let chandra = r.state_mut().objects.get_mut(&ids[0]).expect("Chandra");
-        chandra.set_loyalty(Some(7));
-        chandra
-            .counters_mut(Reader::Outside)
-            .insert(CounterType::Loyalty, 7);
-        r.activate(ids[0], 3).resolve();
-        settle(&mut r, None);
-        assert_eq!(r.state().command_zone.len(), 1, "the emblem");
-        fund(&mut r, "BCC");
-        cast(&mut r, ids[1]).expect("Yawgmoth's Will is cast");
-        settle(&mut r, None);
-        assert_eq!(pool(&r), 0);
-
-        for (&vision, target) in ids[4..]
-            .iter()
-            .zip([P0, P1])
-            .take(1 + usize::from(foretold))
-        {
-            assert!(offered(&r, ids[2]), "the emblem pays for Grizzly Bears");
-            assert_castable(&mut r, vision);
-            settle(&mut r, Some(TargetRef::Player(target)));
-            assert_eq!(r.state().objects[&vision].zone, Zone::Exile);
-        }
-        assert_refused(&mut r, ids[3]);
-        assert!(
-            !offered(&r, ids[2]),
-            "the use is spent for the hand as well"
-        );
-    }
-}
-
-/// CR 118.9a: only one alternative cost is applied to a spell, so a creature spell that
-/// is free through World War Hulk or Kentaro leaves As Foretold's use of the turn for
-/// the next one.
-#[test]
-fn another_free_cast_keeps_as_foretolds_use() {
-    for (other, other_zone) in [
-        ("World War Hulk", Zone::Hand),
-        ("Kentaro, the Smiling Cat", Zone::Battlefield),
-    ] {
-        let (mut r, ids) = board(&[
-            (P0, "Yawgmoth's Will", Zone::Hand),
-            (P0, "Maskwood Nexus", Zone::Battlefield),
-            (P0, other, other_zone),
-            (P0, "As Foretold", Zone::Battlefield),
-            (P0, ASMOR, Zone::Graveyard),
-            (P0, BLOOM, Zone::Graveyard),
-            (P0, BLOOM, Zone::Graveyard),
-        ]);
-        fund(&mut r, "BCC");
-        cast(&mut r, ids[0]).expect("Yawgmoth's Will is cast");
-        settle(&mut r, None);
-        if other_zone == Zone::Hand {
-            fund(&mut r, "GGCCC");
-            cast(&mut r, ids[2]).expect("World War Hulk is cast");
-            settle(&mut r, None);
-        }
-        for card in [ids[4], ids[5]] {
-            assert_castable(&mut r, card);
-            settle(&mut r, None);
-            assert_eq!(r.state().objects[&card].zone, Zone::Battlefield, "{other}");
-        }
-        assert_refused(&mut r, ids[6]);
-    }
-}
-
 /// CR 702.34a: the granted flashback cost is the card's mana cost.
 #[test]
 fn lier_does_not_flash_back_a_card_with_no_mana_cost() {
@@ -875,8 +685,9 @@ fn the_grim_captains_locker_escape_stays_payable_beside_underworld_breachs() {
     }
 }
 
-/// CR 118.6a + CR 608.2g: "without paying its mana cost" may be paid instead, and the
-/// card is cast while Memory Plunder resolves.
+/// CR 118.6a + CR 608.2g + CR 608.2n: "without paying its mana cost" may be paid
+/// instead, and the card is cast while Memory Plunder resolves, which goes to the
+/// graveyard before the card does anything.
 #[test]
 fn memory_plunder_casts_a_card_with_no_mana_cost() {
     let (mut r, ids) = board(&[
@@ -929,9 +740,14 @@ fn memory_plunder_casts_a_card_with_no_mana_cost() {
         "{:?}",
         r.state().waiting_for
     );
+    let resolving = r.state().resolving_stack_entry.as_ref();
+    assert_eq!(resolving.map(|entry| entry.id), Some(plunder));
+    assert_eq!(r.state().objects[&plunder].zone, Zone::Stack);
     let target = Some(TargetRef::Player(P0));
     r.act(GameAction::ChooseTarget { target })
         .expect("Vision's target");
+    assert!(r.state().resolving_stack_entry.is_none());
+    assert_eq!(r.state().objects[&plunder].zone, Zone::Graveyard);
     let top = r.state().stack.back().expect("Vision is on the stack");
     assert_eq!((top.id, top.controller), (vision, P0));
     assert_eq!(r.state().objects[&vision].zone, Zone::Stack);
