@@ -22639,8 +22639,8 @@ fn sacrificial_tap_sources_to_keep(
     );
     // CR 605.4a: count the triggered mana the live payment receives.
     super::triggers::settle_echo_bonuses_for_preview(&mut simulated, &events);
-    // This entry doesn't count Phyrexian symbols left to life: while there is a source to
-    // sacrifice, the player chooses between it and the life.
+    // This entry doesn't count Phyrexian symbols left to life: while a mana ability can
+    // sacrifice something, the player chooses between that and the life.
     if super::casting::can_feasibly_pay_mana_cost_with_options(
         &simulated,
         player,

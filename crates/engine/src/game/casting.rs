@@ -29439,8 +29439,8 @@ pub fn can_pay_cost_after_auto_tap_with_probe(
 /// them, or `None` to tap for the whole cost.
 ///
 /// It is the last resort: `None` where tapping for the whole cost pays. A caster with a
-/// manual route makes the mana by hand first, as before. It doesn't cover a player who has
-/// a mana source to sacrifice, which is that player's choice.
+/// manual route makes the mana by hand first, as before. It doesn't cover a player who can
+/// activate a mana ability that sacrifices something, which is that player's choice.
 pub(super) fn tap_cost_with_symbols_left_to_life(
     state: &GameState,
     player: PlayerId,
@@ -29797,9 +29797,9 @@ pub(crate) enum ManualPaymentRoute {
 ///
 /// The single authority, read by two consumers: the castability gate
 /// ([`can_feasibly_pay_mana_cost_without_x_with_probe`]: auto-tap, `Feasible`
-/// or [`tap_cost_with_symbols_left_to_life`]), and the reducer (`casting_costs::pay_and_push_adventure`),
-/// which carries an Auto cast the Auto payer can't finish into
-/// `WaitingFor::ManaPayment` exactly when the route is `Feasible`.
+/// or [`tap_cost_with_symbols_left_to_life`]), and the reducer
+/// (`casting_costs::pay_and_push_adventure`), which carries an Auto cast the Auto
+/// payer can't finish into `WaitingFor::ManaPayment` exactly when the route is `Feasible`.
 pub(crate) fn spell_payment_manual_route(
     state: &GameState,
     player: PlayerId,

@@ -3,9 +3,9 @@
 //!
 //! Before, auto-tap looked for mana for every such symbol first. Beside a source with
 //! "{1}, {T}: Add one mana of any color." it spent mana on the activation cost to
-//! make the symbol's color, came up short, and the spell was not offered. Phyrexian
-//! Metamorph ({3}{U/P}) with Mana Crypt and Talon Gates of Madara is the smallest
-//! case: three colorless mana and 2 life pay for it.
+//! make the symbol's color, came up short, and the spell was not offered: Phyrexian
+//! Metamorph ({3}{U/P}) with Mana Crypt and Talon Gates of Madara, although three
+//! colorless mana and 2 life pay for it.
 
 use engine::ai_support::legal_actions;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
@@ -164,7 +164,7 @@ fn metamorph_is_cast_with_life_beside_a_filter_source() {
 }
 
 #[test]
-fn dismember_leaves_only_as_many_symbols_to_life_as_needed() {
+fn dismember_leaves_one_or_both_symbols_to_life() {
     // {1}{B/P}{B/P}: Prismatic Lens alone pays {1}. At 3 life only one {B/P} can be
     // paid with life, and the Swamp pays the other.
     for (permanents, life, choices, paid) in [
@@ -193,22 +193,17 @@ fn a_symbol_the_sources_can_pay_costs_no_life() {
 
 #[test]
 fn life_that_cannot_be_paid_does_not_make_the_spell_payable() {
-    let sources = ["Mana Crypt", "Talon Gates of Madara"];
-    // CR 119.4: 2 life can be paid only with 2 or more.
-    assert!(board("Phyrexian Metamorph", &sources, 1).offer().is_none());
-    assert!(board("Phyrexian Metamorph", &sources, 3).offer().is_some());
+    // {1}{B/P}{B/P}: Prismatic Lens pays {1}, and two life payments need 4 life (CR 119.4).
+    assert!(board("Dismember", &["Prismatic Lens"], 3).offer().is_none());
+    assert!(board("Dismember", &["Prismatic Lens"], 4).offer().is_some());
     // Yasharn, Implacable Earth: "Players can't pay life or sacrifice nonland
     // permanents to cast spells or activate abilities."
-    let with_yasharn = [sources[0], sources[1], "Yasharn, Implacable Earth"];
-    assert!(board("Phyrexian Metamorph", &with_yasharn, 20)
-        .offer()
-        .is_none());
+    let with_yasharn = ["Prismatic Lens", "Yasharn, Implacable Earth"];
+    assert!(board("Dismember", &with_yasharn, 20).offer().is_none());
     // Two mana are not three, whatever life pays.
     assert!(board("Phyrexian Metamorph", &["Mana Crypt"], 20)
         .offer()
         .is_none());
-    // Two life payments need 4 life (CR 119.4 for each).
-    assert!(board("Dismember", &["Prismatic Lens"], 3).offer().is_none());
 }
 
 #[test]
