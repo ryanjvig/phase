@@ -30,6 +30,11 @@ struct Board {
 /// P0's main phase with `permanents` untapped and `spell` in hand; P1 has two
 /// Grizzly Bears, so that a target is asked for before the payment.
 fn board(spell: &str, permanents: &[&str], life: i32) -> Board {
+    board_with_spell_in(Zone::Hand, spell, permanents, life)
+}
+
+/// As [`board`], with `spell` in `zone` and three Islands in P0's graveyard.
+fn board_with_spell_in(zone: Zone, spell: &str, permanents: &[&str], life: i32) -> Board {
     let db = shared_card_db().expect("the card fixture is committed");
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain).with_life(P0, life);
@@ -38,7 +43,10 @@ fn board(spell: &str, permanents: &[&str], life: i32) -> Board {
     }
     let creature = scenario.add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db);
     scenario.add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db);
-    let spell = scenario.add_real_card(P0, spell, Zone::Hand, db);
+    for _ in 0..3 {
+        scenario.add_real_card(P0, "Island", Zone::Graveyard, db);
+    }
+    let spell = scenario.add_real_card(P0, spell, zone, db);
     let runner = scenario.build();
     assert!(runner.state().stack.is_empty());
     assert!(matches!(
@@ -290,5 +298,19 @@ fn an_offered_spell_can_be_completed() {
             .offer()
             .map(|_| board.least_life().expect("an offer can be completed"));
         assert_eq!(completed, paid, "{spell}: {permanents:?}");
+    }
+}
+
+#[test]
+fn a_spell_that_escapes_is_paid_with_life_too() {
+    // Underworld Breach: "The escape cost is equal to the card's mana cost plus exile three
+    // other cards from your graveyard." The cards are exiled only when the mana is paid, so
+    // the mana is made on another path than for a spell from the hand.
+    for permanents in [
+        ["Underworld Breach", "Mana Crypt", "Talon Gates of Madara"],
+        ["Underworld Breach", "Mana Crypt", "Prismatic Lens"],
+    ] {
+        let board = board_with_spell_in(Zone::Graveyard, "Phyrexian Metamorph", &permanents, 20);
+        assert_eq!(board.least_life(), Some(2), "{permanents:?}");
     }
 }
