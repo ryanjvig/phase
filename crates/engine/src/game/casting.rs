@@ -29472,10 +29472,12 @@ pub fn can_pay_cost_after_auto_tap_with_probe(
 /// them, or `None` to tap for the whole cost.
 ///
 /// It is the last resort: `None` where tapping for the whole cost pays. A caster with a
-/// manual route makes the mana by hand first, as before. It doesn't cover a player who can
-/// activate a mana ability that sacrifices something without making mana for it first:
-/// what to sacrifice is that player's choice. The listing that says so can hold an ability
-/// whose own mana cost can't be paid (Terrarion); the player isn't covered then either.
+/// manual route makes the mana by hand first, as before. It doesn't cover:
+/// - a cost that a minimum (Trinisphere) raises once life pays its symbols.
+/// - a player whose life can pay for ordinary mana as well (K'rrik, Son of Yawgmoth).
+/// - a player who can activate a mana ability that sacrifices something without making mana
+///   for it first: what to sacrifice is that player's choice. The listing that says so can
+///   hold an ability whose own mana cost can't be paid (Terrarion).
 pub(super) fn tap_cost_with_symbols_left_to_life(
     state: &GameState,
     player: PlayerId,
@@ -29485,6 +29487,7 @@ pub(super) fn tap_cost_with_symbols_left_to_life(
 ) -> Option<ManaCost> {
     let symbols = mana_payment::native_phyrexian_shards(cost).len();
     if symbols == 0
+        || !super::static_abilities::player_life_payment_colors(state, player).is_empty()
         || can_pay_cost_after_auto_tap_with_probe(state, player, source_id, cost, probe)
         || super::mana_sources::activatable_mana_source_selections(state, player)
             .iter()
@@ -29495,6 +29498,19 @@ pub(super) fn tap_cost_with_symbols_left_to_life(
     let mut flushed = state.clone();
     super::layers::flush_layers(&mut flushed);
     let spell_meta = build_spell_meta(&flushed, player, source_id)?;
+    let without_symbols = |paid_with_life: usize| {
+        let choices = vec![crate::types::game_state::ShardChoice::PayLife; paid_with_life];
+        let no_colors = crate::types::mana::LifePaymentColors::EMPTY;
+        mana_payment::mana_cost_for_phyrexian_choices(cost, &choices, no_colors)
+    };
+    // CR 601.2b + CR 601.2f: the player chooses life before Trinisphere counts the mana, but
+    // the minimum in `cost` counted the symbols as mana.
+    let least_mana = without_symbols(symbols);
+    let mut with_minimum = least_mana.clone();
+    apply_cost_floor(&flushed, player, source_id, &mut with_minimum);
+    if with_minimum != least_mana {
+        return None;
+    }
     let context = PaymentContext::Spell(&spell_meta);
     let life_before_taps = super::life_costs::max_phyrexian_life_payments_for_payment(
         &flushed,
@@ -29503,12 +29519,7 @@ pub(super) fn tap_cost_with_symbols_left_to_life(
     );
     // The Phyrexian symbols of a printed cost are all the same, so only their number counts.
     (1..=symbols)
-        .map(|paid_with_life| {
-            let choices = vec![crate::types::game_state::ShardChoice::PayLife; paid_with_life];
-            let no_colors = crate::types::mana::LifePaymentColors::EMPTY;
-            let tap_cost = mana_payment::mana_cost_for_phyrexian_choices(cost, &choices, no_colors);
-            (paid_with_life, tap_cost)
-        })
+        .map(|paid_with_life| (paid_with_life, without_symbols(paid_with_life)))
         .find(|(paid_with_life, tap_cost)| {
             let mut tapped = flushed.clone();
             let payable = can_pay_mana_cost_after_auto_tap_with_context_in_place(

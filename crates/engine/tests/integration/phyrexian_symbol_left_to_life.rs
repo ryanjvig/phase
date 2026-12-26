@@ -8,11 +8,13 @@
 //! colorless mana and 2 life pay for it.
 
 use engine::ai_support::legal_actions;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::actions::GameAction;
-use engine::types::game_state::{PayCostKind, ShardChoice, ShardOptions, WaitingFor};
+use engine::types::game_state::{ShardChoice, ShardOptions, WaitingFor};
 use engine::types::identifiers::ObjectId;
+use engine::types::mana::ManaSourcePenalty;
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
 use engine::types::TargetRef;
@@ -83,12 +85,17 @@ impl Board {
         )
     }
 
-    fn permanents_named(&self, name: &str) -> usize {
-        let state = self.runner.state();
-        let permanents = state.battlefield.iter();
-        permanents
-            .filter(|id| state.objects[*id].name == name)
+    /// The number of P0's cards with this name in `zone`.
+    fn count(&self, zone: Zone, name: &str) -> usize {
+        let objects = self.runner.state().objects.values();
+        objects
+            .filter(|card| card.owner == P0 && card.zone == zone && card.name == name)
             .count()
+    }
+
+    /// The mana spent to cast the spell.
+    fn mana_spent(&self) -> u32 {
+        self.runner.state().objects[&self.spell].mana_spent_to_cast_amount
     }
 
     /// Answers a prompt with an action that is offered there.
@@ -102,8 +109,8 @@ impl Board {
     }
 
     /// Casts the offered spell with automatic payment up to the prompt for its
-    /// life-payable symbols, which must show `options` before anything is paid. A
-    /// sacrifice takes the last permanent that P0 can sacrifice.
+    /// life-payable symbols, which must show `options` before anything is paid. Other
+    /// costs take the last of the cards that P0 can choose.
     fn cast_to_prompt(&mut self, options: &[ShardOptions]) {
         let before = self.resources();
         let offer = self.offer().expect("the spell is offered");
@@ -115,12 +122,11 @@ impl Board {
                 },
                 WaitingFor::PayCost {
                     player: P0,
-                    kind: PayCostKind::Sacrifice,
                     choices,
-                    count: 1,
+                    count,
                     ..
                 } => GameAction::SelectCards {
-                    cards: choices.last().copied().into_iter().collect(),
+                    cards: choices[choices.len() - count..].to_vec(),
                 },
                 _ => break,
             };
@@ -197,12 +203,6 @@ fn metamorph_is_cast_with_life_beside_a_filter_source() {
         &["Mana Crypt", "Prismatic Lens"],
         // {2} for the color: Crypt and Wastes make exactly {3}.
         &["Mana Crypt", "Wastes", "Celestial Prism"],
-        // K'rrik lets life pay for {B}; the {U/P} is still a printed symbol.
-        &[
-            "K'rrik, Son of Yawgmoth",
-            "Mana Crypt",
-            "Talon Gates of Madara",
-        ],
         // No filter source: offered before as well.
         &["Mana Crypt", "Wastes"],
     ] {
@@ -306,6 +306,55 @@ fn a_source_to_sacrifice_costs_no_more_life_than_before() {
 }
 
 #[test]
+fn the_player_chooses_what_to_sacrifice() {
+    // Phyrexian Tower: "{T}: Add {C}." and "{T}, Sacrifice a creature: Add {B}{B}." The
+    // sacrifice and the Wastes pay {3}. If auto-tap took {C} from the Tower, the Wastes and the
+    // Lens would do for the rest, but the player couldn't choose the sacrifice any more.
+    let tower = "Phyrexian Tower";
+    let permanents = ["Prismatic Lens", "Wastes", tower, "Memnite", "Ornithopter"];
+    let mut board = board("Phyrexian Metamorph", &permanents, 20);
+    let offer = board.offer().expect("the spell is offered");
+    board.runner.act(offer).expect("the offer is legal");
+    let WaitingFor::ManaSourceSelection { options, .. } = &board.runner.state().waiting_for else {
+        panic!("unexpected prompt: {:?}", board.runner.state().waiting_for);
+    };
+    let state = board.runner.state();
+    let sacrifice = options
+        .iter()
+        .find(|row| row.penalty == ManaSourcePenalty::Sacrifices)
+        .expect("a sacrifice is offered")
+        .clone();
+    assert_eq!(state.objects[&sacrifice.source.object_id].name, tower);
+    assert!(!state.objects[&sacrifice.source.object_id].tapped);
+    let selection = GameAction::ActivateManaSource {
+        selection: sacrifice,
+    };
+    board.runner.act(selection).expect("the option is legal");
+    let WaitingFor::PayCost { choices, .. } = &board.runner.state().waiting_for else {
+        panic!("unexpected prompt: {:?}", board.runner.state().waiting_for);
+    };
+    let creatures = choices.clone();
+    assert_eq!(creatures.len(), 2);
+    assert_eq!(board.count(Zone::Battlefield, "Memnite"), 1);
+    assert_eq!(board.count(Zone::Battlefield, "Ornithopter"), 1);
+    let state = board.runner.state();
+    let memnite = creatures
+        .into_iter()
+        .filter(|id| state.objects[id].name == "Memnite")
+        .collect();
+    board.answer(GameAction::SelectCards { cards: memnite });
+    assert_eq!(board.count(Zone::Graveyard, "Memnite"), 1);
+    assert_eq!(board.count(Zone::Battlefield, "Ornithopter"), 1);
+    board.answer(GameAction::PassPriority);
+    board.answer(GameAction::SubmitPhyrexianChoices {
+        choices: vec![PayLife],
+    });
+    assert_eq!(board.count(Zone::Stack, "Phyrexian Metamorph"), 1);
+    assert_eq!(board.mana_spent(), 3);
+    assert_eq!(board.runner.life(P0), 18);
+}
+
+#[test]
 fn an_offered_spell_can_be_completed() {
     // `None`: not offered, because no payment is found.
     for (spell, permanents, life, paid) in [
@@ -324,14 +373,7 @@ fn an_offered_spell_can_be_completed() {
             3,
             None,
         ),
-        // Pristine Talisman: "{T}: Add {C}. You gain 1 life." The choice of life is checked
-        // before that life is gained; at 3 life, 2 are paid and 1 is gained.
-        (
-            "Phyrexian Metamorph",
-            &["Pristine Talisman", "Prismatic Lens", "Wastes"],
-            1,
-            None,
-        ),
+        // Pristine Talisman: "{T}: Add {C}. You gain 1 life." 2 life are paid, 1 is gained.
         (
             "Phyrexian Metamorph",
             &["Pristine Talisman", "Prismatic Lens", "Wastes"],
@@ -345,7 +387,27 @@ fn an_offered_spell_can_be_completed() {
             20,
             Some(2),
         ),
-        // {4}{B}{B/P}: the Petal's sacrifice would be the player's choice.
+    ] {
+        let board = board(spell, permanents, life);
+        let completed = board
+            .offer()
+            .map(|_| board.least_life().expect("an offer can be completed"));
+        assert_eq!(completed, paid, "{spell}: {permanents:?}");
+    }
+}
+
+#[test]
+fn what_the_last_resort_leaves_out_is_never_offered_in_vain() {
+    // The rules allow these casts, but the engine doesn't find them. Should they be offered
+    // one day, they must also be completed.
+    for (spell, permanents, life) in [
+        // Pristine Talisman gains the second life only when it is tapped.
+        (
+            "Phyrexian Metamorph",
+            &["Pristine Talisman", "Prismatic Lens", "Wastes"][..],
+            1,
+        ),
+        // {4}{B}{B/P}: the Petal's sacrifice is the player's choice.
         (
             "Vraska, Betrayal's Sting",
             &[
@@ -356,15 +418,59 @@ fn an_offered_spell_can_be_completed() {
                 "Unknown Shores",
             ],
             20,
-            None,
         ),
     ] {
         let board = board(spell, permanents, life);
-        let completed = board
-            .offer()
-            .map(|_| board.least_life().expect("an offer can be completed"));
-        assert_eq!(completed, paid, "{spell}: {permanents:?}");
+        assert!(
+            board.offer().is_none() || board.least_life().is_some(),
+            "{spell}: {permanents:?}"
+        );
     }
+}
+
+#[test]
+fn life_for_an_ordinary_black_symbol_costs_no_loyalty() {
+    // Vraska is {4}{B}{B/P}. K'rrik lets life pay for {B}, but compleated counts only the
+    // {B/P} (CR 702.150a). The last resort isn't used under K'rrik, so there is no offer at
+    // 3 life. The rules allow the cast; if it is offered one day, her loyalty must be right.
+    let permanents = [
+        "K'rrik, Son of Yawgmoth",
+        "Wastes",
+        "Wastes",
+        "Wastes",
+        "Swamp",
+        "Prismatic Lens",
+    ];
+    let mut board = board("Vraska, Betrayal's Sting", &permanents, 3);
+    if board.offer().is_some() {
+        assert_eq!(
+            board.cast(&[ManaOrLife, ManaOrLife], &[PayLife, PayMana]),
+            2
+        );
+        board.runner.advance_until_stack_empty();
+        let vraska = &board.runner.state().objects[&board.spell];
+        assert_eq!(
+            (vraska.zone, vraska.loyalty(Reader::Outside)),
+            (Zone::Battlefield, Some(6))
+        );
+    }
+}
+
+#[test]
+fn life_does_not_undercut_trinisphere() {
+    // "As long as this artifact is untapped, each spell that would cost less than three mana to
+    // cast costs three mana to cast." Life for both symbols of Dismember leaves {1}, so three
+    // mana are due (CR 601.2b, CR 601.2f), and the Lens makes one.
+    let lens = board("Dismember", &["Trinisphere", "Prismatic Lens"], 20);
+    assert!(lens.offer().is_none());
+    let three_mana = ["Trinisphere", "Wastes", "Wastes", "Wastes"];
+    let three_mana = board("Dismember", &three_mana, 20);
+    assert_eq!(three_mana.least_life(), Some(4));
+    // Life for the {U/P} of Phyrexian Metamorph leaves three mana.
+    let sources = ["Trinisphere", "Mana Crypt", "Talon Gates of Madara"];
+    let mut metamorph = board("Phyrexian Metamorph", &sources, 20);
+    assert_eq!(metamorph.cast(&[LifeOnly], &[PayLife]), 2);
+    assert_eq!(metamorph.mana_spent(), 3);
 }
 
 #[test]
@@ -376,8 +482,19 @@ fn a_spell_that_escapes_is_paid_with_life_too() {
         ["Underworld Breach", "Mana Crypt", "Talon Gates of Madara"],
         ["Underworld Breach", "Mana Crypt", "Prismatic Lens"],
     ] {
-        let board = board_with_spell_in(Zone::Graveyard, "Phyrexian Metamorph", &permanents, 20);
-        assert_eq!(board.least_life(), Some(2), "{permanents:?}");
+        let spell = "Phyrexian Metamorph";
+        let mut board = board_with_spell_in(Zone::Graveyard, spell, &permanents, 20);
+        let before = board.resources();
+        board.cast_to_prompt(&[LifeOnly]);
+        assert_eq!(board.count(Zone::Graveyard, "Island"), 3);
+        board.answer(GameAction::CancelCast);
+        assert_eq!(board.count(Zone::Graveyard, "Island"), 3);
+        assert_eq!(board.count(Zone::Graveyard, spell), 1);
+        assert_eq!(board.resources(), before);
+
+        assert_eq!(board.cast(&[LifeOnly], &[PayLife]), 2, "{permanents:?}");
+        assert_eq!(board.count(Zone::Exile, "Island"), 3);
+        assert_eq!(board.mana_spent(), 3);
     }
 }
 
@@ -391,6 +508,10 @@ fn a_black_symbol_paid_with_life_needs_no_mana() {
     let before = board.resources();
     assert_eq!(board.cast(&[ManaOrLife], &[PayLife]), 2);
     assert_eq!(board.resources(), (before.0 - 2, before.1, before.2));
-    assert_eq!(board.permanents_named("Memnite"), 0, "it is sacrificed");
-    assert_eq!(board.permanents_named("K'rrik, Son of Yawgmoth"), 1);
+    assert_eq!(
+        board.count(Zone::Battlefield, "Memnite"),
+        0,
+        "it is sacrificed"
+    );
+    assert_eq!(board.count(Zone::Battlefield, "K'rrik, Son of Yawgmoth"), 1);
 }
