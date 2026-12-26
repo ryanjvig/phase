@@ -302,15 +302,21 @@ fn a_source_to_sacrifice_costs_no_more_life_than_before() {
 }
 
 #[test]
-fn a_sacrifice_ability_that_cannot_be_paid_for_is_no_choice() {
-    // Terrarion: "{2}, {T}, Sacrifice this artifact: Add two mana in any combination of
-    // colors." The Lens makes one mana.
+fn a_terrarion_that_cannot_be_paid_for_is_no_choice() {
+    // "{2}, {T}, Sacrifice this artifact: Add two mana in any combination of colors." The
+    // Lens makes one mana. Not so for Guild Globe, see `tap_cost_with_symbols_left_to_life`.
     let sources = ["Prismatic Lens", "Terrarion"];
     let mut board = board("Dismember", &sources, 20);
     assert_eq!(board.cast(&[LifeOnly, LifeOnly], &[PayLife, PayLife]), 4);
-    assert_eq!(board.permanents_named("Terrarion"), 1);
-    let (_, _, tapped) = board.resources();
-    assert_eq!(tapped.len(), 1, "only the Lens");
+    let state = board.runner.state();
+    let left_untapped = state.battlefield.iter().filter(|id| {
+        let object = &state.objects[*id];
+        object.controller == P0 && !object.tapped
+    });
+    let names: Vec<_> = left_untapped
+        .map(|id| state.objects[id].name.as_str())
+        .collect();
+    assert_eq!(names, ["Terrarion"]);
 }
 
 #[test]
