@@ -22451,7 +22451,6 @@ pub(super) fn auto_tap_mana_sources_excluding(
         None,
         None,
         AutoTapRowPolicy::Choose,
-        LifeSymbolPlan::LeaveWhenNeeded,
     );
 }
 
@@ -22528,7 +22527,6 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_and_resume(
         resume,
         parent,
         AutoTapRowPolicy::Choose,
-        LifeSymbolPlan::LeaveWhenNeeded,
     );
 }
 
@@ -22555,7 +22553,6 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding(
         None,
         None,
         AutoTapRowPolicy::Choose,
-        LifeSymbolPlan::LeaveWhenNeeded,
     );
 }
 
@@ -22589,7 +22586,6 @@ pub(super) fn auto_tap_non_sacrificial_mana_sources(
         resume,
         None,
         AutoTapRowPolicy::Choose,
-        LifeSymbolPlan::LeaveWhenNeeded,
     );
 }
 
@@ -22643,9 +22639,7 @@ fn sacrificial_tap_sources_to_keep(
     );
     // CR 605.4a: count the triggered mana the live payment receives.
     super::triggers::settle_echo_bonuses_for_preview(&mut simulated, &events);
-    if super::casting::cost_is_payable_leaving_no_symbol_to_life(
-        &simulated, player, source_id, cost,
-    ) {
+    if super::casting::can_feasibly_pay_mana_cost(&simulated, player, Some(source_id), cost) {
         return HashSet::new();
     }
     mana_sources::activatable_mana_source_selections(state, player)
@@ -22780,7 +22774,6 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_cached(
     payment_context: Option<&PaymentContext<'_>>,
     excluded_sources: &HashSet<ObjectId>,
     source_cache: Option<&AutoTapSourceCache>,
-    life_symbols: LifeSymbolPlan,
 ) {
     auto_tap_mana_sources_inner(
         state,
@@ -22796,7 +22789,6 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_cached(
         None,
         None,
         AutoTapRowPolicy::Choose,
-        life_symbols,
     );
 }
 
@@ -23006,312 +22998,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// CR 107.4f: whether an automatic payment may leave symbols to life so that the
-/// sources pay for the rest of the cost.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum LifeSymbolPlan {
-    /// Leave symbols to life where nothing else pays the cost.
-    #[default]
-    LeaveWhenNeeded,
-    /// As [`Self::LeaveWhenNeeded`], for a verdict that a manual payment route makes
-    /// "payable" too. Its caller asks for that route itself, so the probe doesn't.
-    LeaveBesideManualRoute,
-    /// Tap for every symbol, as the manual payment route is judged.
-    TapForEvery,
-}
-
-thread_local! {
-    static TAPS_FOR_EVERY_SYMBOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `judge` with [`LifeSymbolPlan::TapForEvery`] for every payment in it, for a
-/// verdict that reaches the automatic payer through the general cost authorities.
-pub(super) fn tapping_for_every_symbol<T>(judge: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            TAPS_FOR_EVERY_SYMBOL.set(self.0);
-        }
-    }
-    let _restore = Restore(TAPS_FOR_EVERY_SYMBOL.replace(true));
-    judge()
-}
-
-/// CR 107.4f + CR 601.2g: taps for `cost`, leaving to life the symbols whose mana
-/// would leave the rest of the cost unpaid. A source spent on such a symbol, or on
-/// the activation cost of the ability that makes its color, is missing elsewhere.
 #[allow(clippy::too_many_arguments)]
 fn auto_tap_mana_sources_inner(
-    state: &mut GameState,
-    player: PlayerId,
-    cost: &crate::types::mana::ManaCost,
-    events: &mut Vec<GameEvent>,
-    deprioritize_source: Option<ObjectId>,
-    excluded_sources: &HashSet<ObjectId>,
-    excluded_penalty: Option<mana_sources::ManaSourcePenalty>,
-    payment_context: Option<&PaymentContext<'_>>,
-    sub_cost_demand: Option<&crate::game::mana_payment::ColorDemand>,
-    source_cache: Option<&AutoTapSourceCache>,
-    resume: Option<&crate::types::game_state::ManaAbilityResume>,
-    parent: Option<&ManaAbilityCostParent>,
-    row_policy: AutoTapRowPolicy,
-    life_symbols: LifeSymbolPlan,
-) {
-    let remainder = match life_symbols {
-        LifeSymbolPlan::LeaveWhenNeeded | LifeSymbolPlan::LeaveBesideManualRoute => {
-            cost_with_needed_symbols_left_to_life(
-                state,
-                player,
-                cost,
-                deprioritize_source,
-                excluded_sources,
-                payment_context,
-                life_symbols,
-            )
-        }
-        LifeSymbolPlan::TapForEvery => None,
-    };
-    let Some(remainder) = remainder else {
-        return auto_tap_mana_sources_for_cost(
-            state,
-            player,
-            cost,
-            events,
-            deprioritize_source,
-            excluded_sources,
-            excluded_penalty,
-            payment_context,
-            sub_cost_demand,
-            source_cache,
-            resume,
-            parent,
-            row_policy,
-        );
-    };
-    // The remainder was judged without the sacrificial sources, so it taps without them.
-    let excluded_sources = &excluding_sacrificial_sources(state, player, excluded_sources);
-    let excluded_penalty = Some(mana_sources::ManaSourcePenalty::Sacrifices);
-    auto_tap_mana_sources_for_cost(
-        state,
-        player,
-        &remainder,
-        events,
-        deprioritize_source,
-        excluded_sources,
-        excluded_penalty,
-        payment_context,
-        sub_cost_demand,
-        source_cache,
-        resume,
-        parent,
-        row_policy,
-    );
-}
-
-/// `excluded_sources` and every source that makes mana only by a sacrifice. An
-/// excluded source does not pay the activation cost of another one either.
-pub(super) fn excluding_sacrificial_sources(
-    state: &GameState,
-    player: PlayerId,
-    excluded_sources: &HashSet<ObjectId>,
-) -> HashSet<ObjectId> {
-    let selections = mana_sources::activatable_mana_source_selections(state, player);
-    let (sacrificial, other): (Vec<_>, Vec<_>) = selections
-        .iter()
-        .partition(|selection| selection.penalty == mana_sources::ManaSourcePenalty::Sacrifices);
-    let other: HashSet<_> = other.iter().map(|row| row.source.object_id).collect();
-    sacrificial
-        .iter()
-        .map(|row| row.source.object_id)
-        .filter(|id| !other.contains(id))
-        .chain(excluded_sources.iter().copied())
-        .collect()
-}
-
-/// What tapping for a cost shows when none of its symbols is paid with life.
-pub(super) enum ManaOnlyPayment {
-    /// The mana pays the cost; the player can still pay life for `max_life` symbols.
-    Pays {
-        max_life: u32,
-    },
-    /// CR 616.1: the payment stops for a player's choice.
-    Paused,
-    Short,
-}
-
-/// CR 601.2g-h: taps the sources for `cost` on a clone and asks whether their mana
-/// alone pays it.
-pub(super) fn pay_with_mana_alone(
-    state: &GameState,
-    player: PlayerId,
-    cost: &ManaCost,
-    source_id: Option<ObjectId>,
-    excluded_sources: &HashSet<ObjectId>,
-    excluded_penalty: Option<mana_sources::ManaSourcePenalty>,
-    payment_context: Option<&PaymentContext<'_>>,
-) -> ManaOnlyPayment {
-    let mut probe = state.clone();
-    let mut probe_events = Vec::new();
-    auto_tap_mana_sources_for_cost(
-        &mut probe,
-        player,
-        cost,
-        &mut probe_events,
-        source_id,
-        excluded_sources,
-        excluded_penalty,
-        payment_context,
-        None,
-        None,
-        None,
-        None,
-        AutoTapRowPolicy::Choose,
-    );
-    if super::casting::mana_ability_cost_payment_is_paused(&probe)
-        || super::triggers::triggered_mana_carrier_owns_interrupted_payment(&probe)
-    {
-        return ManaOnlyPayment::Paused;
-    }
-    // CR 605.4a: mana the payment adds after the taps (High Tide) counts too.
-    super::triggers::resolve_tap_mana_triggers_inline(&mut probe, &mut probe_events, 0);
-    super::triggers::settle_echo_bonuses_for_preview(&mut probe, &probe_events);
-    let mana_spend_permission = super::casting::player_mana_spend_permission_for_payment(
-        &probe,
-        player,
-        source_id,
-        payment_context,
-    );
-    let permissions = super::static_abilities::build_cost_permission_context_for_payment(
-        &probe,
-        player,
-        mana_spend_permission,
-        payment_context,
-    );
-    let pays = probe.players.iter().any(|payer| {
-        payer.id == player
-            && mana_payment::can_pay_for_spell(
-                &payer.mana_pool,
-                cost,
-                payment_context,
-                crate::types::mana::CostPermissionContext {
-                    max_life: 0,
-                    ..permissions
-                },
-            )
-    });
-    if pays {
-        ManaOnlyPayment::Pays {
-            max_life: permissions.max_life,
-        }
-    } else {
-        ManaOnlyPayment::Short
-    }
-}
-
-/// CR 107.4f + CR 601.2g: the part of `cost` to tap for when the cost can be paid
-/// only if one or more of its symbols are left to life, or `None` to tap for every
-/// symbol.
-///
-/// It is a last resort: `None` whenever tapping for every symbol pays, stops for a
-/// player's choice, or the caster of a spell has a manual route, so none of those
-/// payments changes (`LifeSymbolPlan::LeaveBesideManualRoute` leaves that last question
-/// to the caller). An activation's manual payment is preferred where it is offered
-/// (`casting::activation_offer_payment_mode`). The remainder with the fewest life
-/// payments whose mana the sources really make is taken. Sacrificial sources are not
-/// used, because their sacrifice is the player's choice.
-fn cost_with_needed_symbols_left_to_life(
-    state: &GameState,
-    player: PlayerId,
-    cost: &ManaCost,
-    source_id: Option<ObjectId>,
-    excluded_sources: &HashSet<ObjectId>,
-    payment_context: Option<&PaymentContext<'_>>,
-    life_symbols: LifeSymbolPlan,
-) -> Option<ManaCost> {
-    // Inside a payment the cost of a mana ability belongs to that payment's plan.
-    // A payment resumed after a player's choice also comes here: it taps for every
-    // symbol that is left.
-    if state.active_auto_tap_row_policy.is_some() || TAPS_FOR_EVERY_SYMBOL.get() {
-        return None;
-    }
-    // CR 116.2f + CR 702.62a: a suspend taps for every symbol, in its offer and in its
-    // payment. Where that falls short it is offered with manual payment, and its player
-    // may make the mana by hand.
-    if matches!(
-        payment_context,
-        Some(PaymentContext::SpecialAction {
-            action: crate::types::mana::SpecialAction::Suspend,
-            ..
-        })
-    ) {
-        return None;
-    }
-    let life_colors = super::static_abilities::player_life_payment_colors(state, player);
-    if !mana_payment::cost_has_life_payable_shard(cost, life_colors) {
-        return None;
-    }
-    let spell_meta = source_id.and_then(|sid| super::casting::build_spell_meta(state, player, sid));
-    let spell_ctx = spell_meta.as_ref().map(PaymentContext::Spell);
-    let payment_context = payment_context.or(spell_ctx.as_ref());
-    if super::casting::cost_is_payable_tapping_for_every_symbol(
-        state,
-        player,
-        source_id,
-        cost,
-        excluded_sources,
-        payment_context,
-    ) {
-        return None;
-    }
-    let mana_spend_permission = super::casting::player_mana_spend_permission_for_payment(
-        state,
-        player,
-        source_id,
-        payment_context,
-    );
-    let sources = excluding_sacrificial_sources(state, player, excluded_sources);
-    // The life a source gains is not counted; the life it costs is.
-    let max_life = super::static_abilities::build_cost_permission_context_for_payment(
-        state,
-        player,
-        mana_spend_permission,
-        payment_context,
-    )
-    .max_life;
-    let mut remainders = mana_payment::costs_with_symbols_left_to_life(cost, life_colors, max_life);
-    let index = remainders.iter().position(|(left_to_life, remainder)| {
-        match pay_with_mana_alone(
-            state,
-            player,
-            remainder,
-            source_id,
-            &sources,
-            Some(mana_sources::ManaSourcePenalty::Sacrifices),
-            payment_context,
-        ) {
-            // The life the sources cost is spent by then.
-            ManaOnlyPayment::Pays { max_life } => *left_to_life <= max_life,
-            // CR 616.1: a payment that stops for a choice has not shown that it pays.
-            ManaOnlyPayment::Paused | ManaOnlyPayment::Short => false,
-        }
-    })?;
-    if life_symbols == LifeSymbolPlan::LeaveBesideManualRoute {
-        return Some(remainders.swap_remove(index).1);
-    }
-    if let (Some(PaymentContext::Spell(_)), Some(sid)) = (payment_context, source_id) {
-        let has_manual_route = super::casting::spell_payment_manual_route(state, player, sid, cost)
-            == super::casting::ManualPaymentRoute::Feasible;
-        // CR 605.3a: a manual route may pay with less life, or none.
-        if has_manual_route {
-            return None;
-        }
-    }
-    Some(remainders.swap_remove(index).1)
-}
-
-/// Plans and activates the sources for `cost`, with mana for every symbol of it.
-#[allow(clippy::too_many_arguments)]
-fn auto_tap_mana_sources_for_cost(
     state: &mut GameState,
     player: PlayerId,
     cost: &crate::types::mana::ManaCost,
@@ -23762,7 +23450,7 @@ fn auto_tap_mana_sources_for_cost(
                         &prepared_parent.pending,
                     );
                     let activation_ctx = activation_context.as_payment_context();
-                    auto_tap_mana_sources_for_cost(
+                    auto_tap_mana_sources_inner(
                         state,
                         player,
                         sub_cost,
@@ -23941,7 +23629,7 @@ fn auto_tap_mana_sources_for_cost(
                 .union(&completed_sources)
                 .copied()
                 .collect();
-            auto_tap_mana_sources_for_cost(
+            auto_tap_mana_sources_inner(
                 state,
                 player,
                 cost,
@@ -24250,7 +23938,7 @@ impl<'a> AutoTapRequirements<'a> {
 }
 
 /// The rows one auto-tap plan activates (Phases 0-2 of
-/// [`auto_tap_mana_sources_for_cost`]). Pure: nothing is tapped here.
+/// [`auto_tap_mana_sources_inner`]). Pure: nothing is tapped here.
 struct AutoTapPlan {
     to_tap: Vec<ManaSourceOption>,
     used_sources: HashSet<ObjectId>,
@@ -25162,7 +24850,7 @@ fn rows_without_avoidable_drawback_combinations(
 /// and Phase 3 will pay it exactly as planned here. `consumed` starts as the
 /// plan's own sources and grows as sub-costs claim more.
 ///
-/// Phase 3 of [`auto_tap_mana_sources_for_cost`] pays a selected sub-cost with a
+/// Phase 3 of [`auto_tap_mana_sources_inner`] pays a selected sub-cost with a
 /// nested auto-tap that reduces it against the live pool, excludes the sources
 /// already used and inherits the outer row policy. This plans that payment with
 /// the same planner over `rows` (the rows that policy allows) minus `consumed`,
@@ -26449,10 +26137,6 @@ pub fn enter_payment_step(
 
     // CR 601.2h: Auto-finalize only when the shared choice-free classifier
     // proves the real Auto payer can complete the locked obligation.
-    // CR 107.4f + CR 605.3a: It must do so without leaving a symbol to life for the
-    // sake of the rest. Where it can't, the caster may know a cheaper payment by hand,
-    // so the payment step opens; confirming it leaves the symbols to life, for a spell
-    // only if no manual route is known.
     let should_auto_finalize = state.pending_cast.as_ref().is_some_and(|pending| {
         if has_tapped_replicate_reservation(state, pending) {
             return false;
@@ -26463,7 +26147,7 @@ pub fn enter_payment_step(
             if super::casting::pending_suspend(pending, player).is_some() {
                 return super::casting::can_pay_suspend_mana(state, player, pending);
             }
-            super::casting::can_pay_cost_tapping_for_every_symbol(
+            super::casting::can_pay_cost_after_auto_tap(
                 state,
                 player,
                 pending.object_id,
@@ -27743,10 +27427,13 @@ pub(super) fn maybe_pause_for_phyrexian_choice(
     }) {
         // A manual Suspend confirmation may spend the pool the player assembled.
     } else if payment_context.is_none() && excluded_sources.is_empty() {
+        let tap_cost = super::casting::tap_cost_with_symbols_left_to_life(
+            state, player, source_id, cost, None,
+        );
         auto_tap_mana_sources_with_context_and_resume(
             &mut preview,
             player,
-            cost,
+            tap_cost.as_ref().unwrap_or(cost),
             &mut preview_events,
             Some(source_id),
             None,

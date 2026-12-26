@@ -4631,52 +4631,6 @@ pub(crate) fn effective_shard_requirement(
     }
 }
 
-/// CR 107.4f: what is left of `cost` to pay with mana when one or more of the
-/// symbols that life can pay are paid with life, at most `max_life` of them.
-/// Each comes with its number of life payments, fewest first. Every choice of
-/// symbols is listed, because the sources may make one color and not another.
-pub(crate) fn costs_with_symbols_left_to_life(
-    cost: &ManaCost,
-    life_colors: crate::types::mana::LifePaymentColors,
-    max_life: u32,
-) -> Vec<(u32, ManaCost)> {
-    let ManaCost::Cost { shards, generic } = cost else {
-        return Vec::new();
-    };
-    let mut remainders = Vec::new();
-    let mut previous = vec![shards.clone()];
-    for left_to_life in 1..=max_life {
-        let mut next: Vec<Vec<ManaCostShard>> = Vec::new();
-        for remainder in &previous {
-            for (index, shard) in remainder.iter().enumerate() {
-                if !is_phyrexian_requirement(&effective_shard_requirement(
-                    shard_to_mana_type(*shard),
-                    life_colors,
-                )) {
-                    continue;
-                }
-                let mut left = remainder.clone();
-                left.remove(index);
-                if !next.contains(&left) {
-                    next.push(left);
-                }
-            }
-        }
-        if next.is_empty() {
-            break;
-        }
-        remainders.extend(next.iter().map(|shards| {
-            let remainder = ManaCost::Cost {
-                shards: shards.clone(),
-                generic: *generic,
-            };
-            (left_to_life, remainder)
-        }));
-        previous = next;
-    }
-    remainders
-}
-
 /// Inverse of `From<ManaColor> for ManaType` — `Colorless` has no `ManaColor`
 /// counterpart so this returns `None` for it.
 fn mana_type_to_color(mt: ManaType) -> Option<crate::types::mana::ManaColor> {
@@ -9861,41 +9815,6 @@ mod tests {
         assert_eq!(spent[0].color, ManaType::Black);
         assert_eq!(life.len(), 1, "the {{B/P}} is paid with 2 life");
         assert_eq!(life[0].amount, 2);
-    }
-
-    #[test]
-    fn costs_with_symbols_left_to_life_lists_every_choice_once() {
-        use ManaCostShard::{Black, PhyrexianBlack, PhyrexianBlue};
-        // CR 107.4f: {2}{U/P}{B/P}{B/P}{B}, fewest life payments first.
-        let cost = |shards: &[ManaCostShard]| ManaCost::Cost {
-            shards: shards.to_vec(),
-            generic: 2,
-        };
-        let printed = cost(&[PhyrexianBlue, PhyrexianBlack, PhyrexianBlack, Black]);
-        let none = crate::types::mana::LifePaymentColors::EMPTY;
-        let one = [
-            (1, cost(&[PhyrexianBlack, PhyrexianBlack, Black])),
-            (1, cost(&[PhyrexianBlue, PhyrexianBlack, Black])),
-        ];
-        assert_eq!(costs_with_symbols_left_to_life(&printed, none, 1), one);
-        let all = costs_with_symbols_left_to_life(&printed, none, 9);
-        assert_eq!(all[..2], one);
-        assert_eq!(
-            all[2..],
-            [
-                (2, cost(&[PhyrexianBlack, Black])),
-                (2, cost(&[PhyrexianBlue, Black])),
-                (3, cost(&[Black])),
-            ]
-        );
-        assert!(costs_with_symbols_left_to_life(&printed, none, 0).is_empty());
-        // K'rrik, Son of Yawgmoth lets life pay the plain {B} too.
-        let krrik = [crate::types::mana::ManaColor::Black].into_iter().collect();
-        assert_eq!(
-            costs_with_symbols_left_to_life(&cost(&[Black]), krrik, 1),
-            [(1, cost(&[]))]
-        );
-        assert!(costs_with_symbols_left_to_life(&cost(&[Black]), none, 1).is_empty());
     }
 
     #[test]
