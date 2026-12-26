@@ -535,38 +535,52 @@ fn a_graveyard_cast_keeps_the_older_as_foretold() {
 }
 
 /// CR 118.6a + CR 601.2b: the emblem of Chandra, Pride of Avishkar casts one spell each
-/// turn for free, from the graveyard or from the hand.
+/// turn for free, from the graveyard or from the hand. As Foretold, which can pay for
+/// less, is used before it.
 #[test]
 fn a_graveyard_cast_uses_chandras_emblem_up() {
-    let (mut r, ids) = board(&[
-        (P0, "Chandra, Pride of Avishkar", Zone::Battlefield),
-        (P0, "Yawgmoth's Will", Zone::Hand),
-        (P0, VISION, Zone::Graveyard),
-        (P0, BLOOM, Zone::Graveyard),
-        (P0, "Grizzly Bears", Zone::Hand),
-    ]);
-    let chandra = r.state_mut().objects.get_mut(&ids[0]).expect("Chandra");
-    chandra.set_loyalty(Some(7));
-    chandra
-        .counters_mut(Reader::Outside)
-        .insert(CounterType::Loyalty, 7);
-    r.activate(ids[0], 3).resolve();
-    settle(&mut r, None);
-    assert_eq!(r.state().command_zone.len(), 1, "the emblem");
-    fund(&mut r, "BCC");
-    cast(&mut r, ids[1]).expect("Yawgmoth's Will is cast");
-    settle(&mut r, None);
-    assert_eq!(pool(&r), 0);
-    assert!(offered(&r, ids[4]), "the emblem pays for Grizzly Bears");
+    for foretold in [false, true] {
+        let mut cards = vec![
+            (P0, "Chandra, Pride of Avishkar", Zone::Battlefield),
+            (P0, "Yawgmoth's Will", Zone::Hand),
+            (P0, "Grizzly Bears", Zone::Hand),
+            (P0, BLOOM, Zone::Graveyard),
+            (P0, VISION, Zone::Graveyard),
+        ];
+        if foretold {
+            cards.push((P0, VISION, Zone::Graveyard));
+            cards.push((P0, "As Foretold", Zone::Battlefield));
+        }
+        let (mut r, ids) = board(&cards);
+        let chandra = r.state_mut().objects.get_mut(&ids[0]).expect("Chandra");
+        chandra.set_loyalty(Some(7));
+        chandra
+            .counters_mut(Reader::Outside)
+            .insert(CounterType::Loyalty, 7);
+        r.activate(ids[0], 3).resolve();
+        settle(&mut r, None);
+        assert_eq!(r.state().command_zone.len(), 1, "the emblem");
+        fund(&mut r, "BCC");
+        cast(&mut r, ids[1]).expect("Yawgmoth's Will is cast");
+        settle(&mut r, None);
+        assert_eq!(pool(&r), 0);
 
-    assert_castable(&mut r, ids[2]);
-    settle(&mut r, Some(TargetRef::Player(P0)));
-    assert_eq!(r.state().objects[&ids[2]].zone, Zone::Exile);
-    assert_refused(&mut r, ids[3]);
-    assert!(
-        !offered(&r, ids[4]),
-        "the use is spent for the hand as well"
-    );
+        for (&vision, target) in ids[4..]
+            .iter()
+            .zip([P0, P1])
+            .take(1 + usize::from(foretold))
+        {
+            assert!(offered(&r, ids[2]), "the emblem pays for Grizzly Bears");
+            assert_castable(&mut r, vision);
+            settle(&mut r, Some(TargetRef::Player(target)));
+            assert_eq!(r.state().objects[&vision].zone, Zone::Exile);
+        }
+        assert_refused(&mut r, ids[3]);
+        assert!(
+            !offered(&r, ids[2]),
+            "the use is spent for the hand as well"
+        );
+    }
 }
 
 /// CR 118.9a: only one alternative cost is applied to a spell, so a creature spell that
