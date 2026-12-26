@@ -29440,8 +29440,7 @@ pub fn can_pay_cost_after_auto_tap_with_probe(
 ///
 /// It is the last resort: `None` where tapping for the whole cost pays. A caster with a
 /// manual route makes the mana by hand first, as before. It doesn't cover a player who has
-/// a mana source to sacrifice, which is that player's choice, or who may pay life for other
-/// symbols too (K'rrik, Son of Yawgmoth).
+/// a mana source to sacrifice, which is that player's choice.
 pub(super) fn tap_cost_with_symbols_left_to_life(
     state: &GameState,
     player: PlayerId,
@@ -29451,7 +29450,6 @@ pub(super) fn tap_cost_with_symbols_left_to_life(
 ) -> Option<ManaCost> {
     let symbols = mana_payment::native_phyrexian_shards(cost).len();
     if symbols == 0
-        || !super::static_abilities::player_life_payment_colors(state, player).is_empty()
         || can_pay_cost_after_auto_tap_with_probe(state, player, source_id, cost, probe)
         || super::mana_sources::activatable_mana_source_selections(state, player)
             .iter()
@@ -29798,8 +29796,8 @@ pub(crate) enum ManualPaymentRoute {
 /// activates those mana abilities at the mana-payment step (CR 117.1d).
 ///
 /// The single authority, read by two consumers: the castability gate
-/// ([`can_feasibly_pay_mana_cost_without_x_with_probe`]: auto-tap or
-/// `Feasible`), and the reducer (`casting_costs::pay_and_push_adventure`),
+/// ([`can_feasibly_pay_mana_cost_without_x_with_probe`]: auto-tap, `Feasible`
+/// or [`tap_cost_with_symbols_left_to_life`]), and the reducer (`casting_costs::pay_and_push_adventure`),
 /// which carries an Auto cast the Auto payer can't finish into
 /// `WaitingFor::ManaPayment` exactly when the route is `Feasible`.
 pub(crate) fn spell_payment_manual_route(

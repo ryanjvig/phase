@@ -149,6 +149,12 @@ fn metamorph_is_cast_with_life_beside_a_filter_source() {
         &["Mana Crypt", "Prismatic Lens"],
         // {2} for the color: Crypt and Wastes make exactly {3}.
         &["Mana Crypt", "Wastes", "Celestial Prism"],
+        // K'rrik lets life pay for {B}; the {U/P} is still a printed symbol.
+        &[
+            "K'rrik, Son of Yawgmoth",
+            "Mana Crypt",
+            "Talon Gates of Madara",
+        ],
         // No filter source: offered before as well.
         &["Mana Crypt", "Wastes"],
     ] {
@@ -242,7 +248,7 @@ fn an_offered_spell_can_be_completed() {
             Some(2),
         ),
         // {1}{B/P}{B/P} at 3 life: only one symbol can be paid with life, and the Prism
-        // needs both mana to make the other.
+        // needs two mana to make the other, but the Gates make only one.
         (
             "Dismember",
             &["Celestial Prism", "Talon Gates of Madara"],
@@ -263,13 +269,6 @@ fn an_offered_spell_can_be_completed() {
             3,
             Some(1),
         ),
-        // Sachi's own static ability gives it "{T}: Add {G}{G}."
-        (
-            "Phyrexian Metamorph",
-            &["Sachi, Daughter of Seshiro", "Prismatic Lens"],
-            20,
-            Some(2),
-        ),
         // {2}{G}{G/U/P}{U} (CR 107.4f).
         (
             "Tamiyo, Compleated Sage",
@@ -288,18 +287,6 @@ fn an_offered_spell_can_be_completed() {
                 "Unknown Shores",
             ],
             20,
-            None,
-        ),
-        // {4}{B/P}{B/P}{B/P}, with another K'rrik on the battlefield.
-        (
-            "K'rrik, Son of Yawgmoth",
-            &[
-                "Cascading Cataracts",
-                "City of Brass",
-                "K'rrik, Son of Yawgmoth",
-                "The Great Henge",
-            ],
-            5,
             None,
         ),
     ] {

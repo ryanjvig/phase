@@ -27439,11 +27439,6 @@ pub(super) fn maybe_pause_for_phyrexian_choice(
         let tap_cost = super::casting::tap_cost_with_symbols_left_to_life(
             state, player, source_id, cost, None,
         );
-        if tap_cost.is_some() {
-            // CR 613.1f: `tap_cost` was found with the layers up to date, so tap that way
-            // too: a mana ability can come from another permanent (Sachi, Daughter of Seshiro).
-            super::layers::flush_layers(&mut preview);
-        }
         auto_tap_mana_sources_with_context_and_resume(
             &mut preview,
             player,
