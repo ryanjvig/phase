@@ -399,6 +399,7 @@ fn another_alternative_cost_makes_no_graveyard_cast_free() {
     for (player, other) in [
         (P0, "Fist of Suns"),
         (P0, "Omniscience"),
+        (P0, "Darksteel Monolith"),
         (P1, "As Foretold"),
         (P1, "Fires of Invention"),
     ] {
