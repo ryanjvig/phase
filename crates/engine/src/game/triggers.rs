@@ -24,7 +24,7 @@ use crate::types::ability::{EffectScope, TapStateChange};
 use crate::types::card_type::CoreType;
 use crate::types::display_only::DisplayOnly;
 use crate::types::events::{
-    GameEvent, ManaAbilityTriggerState, ManaTapState, TriggeredAbilityOrigin,
+    GameEvent, ManaAbilityTriggerState, ManaTapState, TapOrigin, TriggeredAbilityOrigin,
 };
 use crate::types::game_state::{
     battlefield_departure_trigger_source_context, AutoMayChoice, BattlefieldDepartureSourceContext,
@@ -25838,6 +25838,64 @@ pub fn own_triggers_on_entry(state: &GameState, entrant: ObjectId) -> Vec<Trigge
         .collect()
 }
 
+/// Which object's additional-cost payment a trigger's "if it was kicked /
+/// bargained" asks about.
+enum PaymentSubject<'a> {
+    /// The object with the triggered ability.
+    TriggerSource,
+    /// The object the trigger event names; `None` when it can't be read.
+    EventObject(Option<&'a GameObject>),
+}
+
+/// CR 603.4 + CR 608.2k: name the object the payment question is about.
+fn payment_subject<'a>(
+    state: &'a GameState,
+    source_context: Option<&TriggerSourceContext>,
+    trigger_event: Option<&GameEvent>,
+) -> PaymentSubject<'a> {
+    let Some(event) = trigger_event else {
+        return PaymentSubject::TriggerSource;
+    };
+    match event {
+        // The stack captures the post-entry source. Recheck that same
+        // incarnation even when the card has since left and returned.
+        GameEvent::ZoneChanged {
+            object_id, record, ..
+        } => {
+            let self_entry = source_context.is_some_and(|context| {
+                record.to_zone == Zone::Battlefield
+                    && context.identity.expected_zone == Zone::Battlefield
+                    && context.identity.reference.object_id == *object_id
+                    && record.entered_incarnation == Some(context.identity.reference.incarnation)
+            });
+            if self_entry {
+                PaymentSubject::TriggerSource
+            } else {
+                PaymentSubject::EventObject(state.objects.get(object_id))
+            }
+        }
+        // "When you cast this spell": the cast spell is the source.
+        GameEvent::SpellCast { object_id, .. }
+            if source_context
+                .is_some_and(|context| context.identity.reference.object_id == *object_id) =>
+        {
+            PaymentSubject::TriggerSource
+        }
+        // CR 608.2h + CR 400.7: "that spell" is read on the stack, or as it last
+        // existed there once it has left without resolving (countered).
+        GameEvent::SpellCast { .. } => PaymentSubject::EventObject(
+            match super::targeting::triggering_spell_for_event(state, event) {
+                Some(super::targeting::TriggeringSpell::OnStack(entry)) => {
+                    state.objects.get(&entry.id)
+                }
+                Some(super::targeting::TriggeringSpell::Departed(record)) => Some(&record.object),
+                Some(super::targeting::TriggeringSpell::Gone) | None => None,
+            },
+        ),
+        _ => PaymentSubject::TriggerSource,
+    }
+}
+
 /// Evaluates the cast-payment facts carried either by the event subject or by
 /// the exact trigger source. Keeping this value-level avoids a source-id
 /// fallback that could bind a later incarnation during an intervening-if
@@ -26295,6 +26353,17 @@ fn trigger_condition_anchors_resolvable(
             return resolve_same_attack_target_anchor(state, source_context, trigger_event)
                 .is_some();
         }
+        // CR 508.1f + CR 603.4: only a tap event that recorded its origin can
+        // say whether the permanent was being declared as an attacker.
+        Some(TriggerConditionAnchor::RecordedTapOrigin) => {
+            return matches!(
+                trigger_event,
+                Some(GameEvent::PermanentTapped {
+                    origin: Some(_),
+                    ..
+                })
+            );
+        }
         None => {}
     }
     match condition {
@@ -26651,9 +26720,9 @@ fn evaluate_trigger_condition_with_source(
                         source.source_read(state).played_from_zone().is_some()
                     })
         }
-        // CR 603.4 + CR 702.33d-f: "if it was kicked" intervening-if.
-        // ETB/LTB trigger conditions refer to the triggering zone-change
-        // object; self-referential triggers fall back to the trigger source.
+        // CR 603.4 + CR 702.33d-f + CR 702.166b: "if it / that spell was kicked"
+        // or "bargained" intervening-if. `payment_subject` picks the object asked
+        // about: the zone-change object, the cast spell, or the trigger source.
         TriggerCondition::AdditionalCostPaid {
             source,
             origin,
@@ -26665,25 +26734,8 @@ fn evaluate_trigger_condition_with_source(
             if kicker_cost.is_some() && variant.is_none() {
                 false
             } else {
-                // The stack captures the post-entry source. Recheck that same
-                // incarnation even when the card has since left and returned.
-                let other_subject = trigger_event.and_then(|event| match event {
-                    GameEvent::ZoneChanged {
-                        object_id, record, ..
-                    } => {
-                        let self_entry = source_context.is_some_and(|context| {
-                            record.to_zone == Zone::Battlefield
-                                && context.identity.expected_zone == Zone::Battlefield
-                                && context.identity.reference.object_id == *object_id
-                                && record.entered_incarnation
-                                    == Some(context.identity.reference.incarnation)
-                        });
-                        (!self_entry).then_some(*object_id)
-                    }
-                    _ => None,
-                });
-                if let Some(event_object_id) = other_subject {
-                    state.objects.get(&event_object_id).is_some_and(|object| {
+                match payment_subject(state, source_context, trigger_event) {
+                    PaymentSubject::EventObject(object) => object.is_some_and(|object| {
                         additional_cost_paid_matches(
                             *source,
                             *origin,
@@ -26694,9 +26746,8 @@ fn evaluate_trigger_condition_with_source(
                             object.additional_cost_payment_count,
                             &object.additional_cost_payments,
                         )
-                    })
-                } else {
-                    source_context.is_some_and(|source_context| {
+                    }),
+                    PaymentSubject::TriggerSource => source_context.is_some_and(|source_context| {
                         let source_read = source_context.source_read(state);
                         additional_cost_paid_matches(
                             *source,
@@ -26708,7 +26759,7 @@ fn evaluate_trigger_condition_with_source(
                             source_read.additional_cost_payment_count(),
                             &source_read.additional_cost_payments(),
                         )
-                    })
+                    }),
                 }
             }
         }
@@ -26843,6 +26894,16 @@ fn evaluate_trigger_condition_with_source(
             .is_some_and(|object| {
                 state.object_tap_count_this_turn.get(&object).copied() == Some(1)
             }),
+        // CR 508.1f + CR 603.4: the tap event records why the permanent became
+        // tapped, so the resolution re-check reads the same fact however combat
+        // has moved on.
+        TriggerCondition::TappedByAttackDeclaration => matches!(
+            trigger_event,
+            Some(GameEvent::PermanentTapped {
+                origin: Some(TapOrigin::AttackDeclaration),
+                ..
+            })
+        ),
         // CR 122.1 + CR 603.4: "if it's the first time counters have been put on
         // that creature this turn" — the intervening-if subject is the object
         // carried by the `CounterAdded` event (the creature that just received
@@ -31970,6 +32031,7 @@ pub mod tests {
                 player: None,
                 caused_by: None,
                 incarnation: None,
+                origin: None,
             }),
             EventContextSeedTiming::StackPush,
         );
@@ -47289,6 +47351,7 @@ pub mod tests {
                 player: None,
                 caused_by: None,
                 incarnation: None,
+                origin: None,
             }],
         );
         pending.collect(
@@ -47298,6 +47361,7 @@ pub mod tests {
                 player: None,
                 caused_by: None,
                 incarnation: None,
+                origin: None,
             }],
         );
 
@@ -47308,6 +47372,7 @@ pub mod tests {
                 player: None,
                 caused_by: None,
                 incarnation: None,
+                origin: None,
             },
         )
         .expect("a tap event names its object");
@@ -47341,6 +47406,7 @@ pub mod tests {
                 player: None,
                 caused_by: None,
                 incarnation: None,
+                origin: None,
             }],
         );
         drop(cancelled);
@@ -48222,6 +48288,42 @@ pub mod tests {
         );
     }
 
+    /// CR 508.1f + CR 603.4: the leaf reads the origin the tap event recorded.
+    /// An event that recorded none, or isn't a tap, makes the condition
+    /// unanswerable, so `Not` can't turn it into a firing trigger.
+    #[test]
+    fn tapped_by_attack_declaration_needs_a_recorded_origin() {
+        let state = setup();
+        let declared = TriggerCondition::TappedByAttackDeclaration;
+        let not_declared = TriggerCondition::Not {
+            condition: Box::new(declared.clone()),
+        };
+        let tap = |origin| GameEvent::PermanentTapped {
+            object_id: ObjectId(42),
+            player: None,
+            caused_by: None,
+            incarnation: None,
+            origin,
+        };
+        let non_tap = GameEvent::CreatureDestroyed {
+            object_id: ObjectId(42),
+            source_id: None,
+            incarnation: None,
+        };
+        for (event, expected_declared, expected_not) in [
+            (tap(Some(TapOrigin::AttackDeclaration)), true, false),
+            (tap(Some(TapOrigin::CostOrEffect)), false, true),
+            (tap(None), false, false),
+            (non_tap, false, false),
+        ] {
+            let holds = |condition: &TriggerCondition| {
+                check_trigger_condition(&state, condition, PlayerId(0), None, Some(&event))
+            };
+            assert_eq!(holds(&declared), expected_declared, "{event:?}");
+            assert_eq!(holds(&not_declared), expected_not, "{event:?}");
+        }
+    }
+
     /// CR 701.26 + CR 603.4: `FirstTimeObjectTappedThisTurn` holds only when the
     /// tapped object (carried by the `PermanentTapped` event) has become tapped
     /// exactly once this turn (ledger == 1). A second tap (== 2) fails the
@@ -48236,6 +48338,7 @@ pub mod tests {
             player: None,
             caused_by: None,
             incarnation: None,
+            origin: None,
         };
         let key = tapped_object_ref(&state, &event).expect("a tap event names its object");
 
@@ -48275,6 +48378,7 @@ pub mod tests {
             player: None,
             caused_by: None,
             incarnation: None,
+            origin: None,
         };
         assert!(!check_trigger_condition(
             &state,
@@ -48320,6 +48424,7 @@ pub mod tests {
             player: None,
             caused_by: None,
             incarnation: Some(incarnation),
+            origin: None,
         };
         let first_time = |state: &GameState, event: &GameEvent| {
             check_trigger_condition(state, &condition, PlayerId(0), None, Some(event))
@@ -48362,18 +48467,21 @@ pub mod tests {
                 player: None,
                 caused_by: None,
                 incarnation: None,
+                origin: None,
             },
             GameEvent::PermanentTapped {
                 object_id: b,
                 player: None,
                 caused_by: None,
                 incarnation: None,
+                origin: None,
             },
             GameEvent::PermanentTapped {
                 object_id: a,
                 player: None,
                 caused_by: None,
                 incarnation: None,
+                origin: None,
             },
         ];
         observe_object_taps(&mut state, &events);
@@ -48409,12 +48517,14 @@ pub mod tests {
                 player: None,
                 caused_by: None,
                 incarnation: None,
+                origin: None,
             },
             GameEvent::PermanentTapped {
                 object_id: tapped,
                 player: None,
                 caused_by: None,
                 incarnation: None,
+                origin: None,
             },
             GameEvent::CounterAdded {
                 object_id: countered,
@@ -50067,6 +50177,7 @@ pub mod tests {
             player: None,
             caused_by: None,
             incarnation: None,
+            origin: None,
         };
 
         assert!(check_trigger_condition_with_source(
@@ -60986,6 +61097,7 @@ pub mod tests {
             player: None,
             caused_by: Some(tapper),
             incarnation: None,
+            origin: None,
         }];
 
         state.waiting_for = if settled {
@@ -73726,6 +73838,7 @@ mod legacy_object_tap_tally_restore_tests {
                 player: None,
                 caused_by: None,
                 incarnation,
+                origin: None,
             });
     }
 
