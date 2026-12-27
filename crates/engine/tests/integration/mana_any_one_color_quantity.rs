@@ -1874,8 +1874,14 @@ fn toluz_keeps_a_payable_hybrid_suffix_with_ineligible_mana() {
 fn zero_yield_counted_activation_refills_from_the_unplanned_lotus_blossom() {
     // CR 605.3b + CR 608.2h: Arbor's other creature disappears during Farm's
     // resolution. Its completed activation adds zero; Blossom must fund UU.
+    // With Thorn's {1}, Arbor's W and Blossom's UU can't pay without Farm's sacrifice.
     for (depletion, with_blossom) in [(1, true), (2, true), (1, false)] {
         let mut s = board();
+        s.add_artifact_from_oracle(
+            P0,
+            "Thorn of Amethyst",
+            "Noncreature spells cost {1} more to cast.",
+        );
         let arbor = s.add_creature_from_oracle(P0, "Arbor Adherent", 2, 4,
             "{T}: Add one mana of any color.\n{T}: Add X mana of any one color, where X is the greatest toughness among other creatures you control.")
             .with_subtypes(vec!["Dog", "Druid"])
@@ -1894,7 +1900,7 @@ fn zero_yield_counted_activation_refills_from_the_unplanned_lotus_blossom() {
             s.with_counter(id, CounterType::Generic("petal".to_owned()), 2);
             id
         });
-        let forests: Vec<_> = (0..5)
+        let forests: Vec<_> = (0..6)
             .map(|_| s.add_basic_land(P0, ManaColor::Green))
             .collect();
         let awakening = spell(&mut s, "Awakening of Vitu-Ghazi", true,
@@ -1909,6 +1915,7 @@ fn zero_yield_counted_activation_refills_from_the_unplanned_lotus_blossom() {
         let opt = s.add_spell_to_hand_from_oracle(P1, "Opt", true,
             "Scry 1. (Look at the top card of your library. You may put that card on the bottom.)\nDraw a card.")
             .with_mana_cost(parse_mtgjson_mana_cost("{U}")).id();
+        s.add_basic_land(P1, ManaColor::Blue);
         s.add_basic_land(P1, ManaColor::Blue);
         let mut r = s.build();
         // This established Farm has untapped since entry. Only the dedicated
@@ -1958,7 +1965,7 @@ fn zero_yield_counted_activation_refills_from_the_unplanned_lotus_blossom() {
             WaitingFor::Priority { player: P0 }
         ));
         if blossom.is_none() {
-            // CR 601.2h: Farm's WW plus Arbor's eventual zero cannot pay WUU.
+            // CR 601.2h: Farm's WW plus Arbor's eventual zero cannot pay {1}{W}{U}{U}.
             assert!(target
                 .cast(absorb)
                 .target_object(opt)
@@ -2000,26 +2007,26 @@ fn zero_yield_counted_activation_refills_from_the_unplanned_lotus_blossom() {
                 Zone::Battlefield
             }
         );
-        // CR 601.2h: the real cast spends exactly three units after refresh.
+        // CR 601.2h: the real cast spends exactly four units after refresh.
         assert_eq!(
             payment.state().objects[&absorb].mana_spent_to_cast_amount,
-            3
+            4
         );
         assert_eq!(
             payment.state().objects[&absorb]
                 .mana_spent_source_snapshots
                 .len(),
-            3
+            4
         );
         assert_eq!(
             payment.state().players[0].mana_pool.total(),
-            if depletion == 1 { 1 } else { 8 }
+            if depletion == 1 { 0 } else { 7 }
         );
         let resolved = payment.resolve();
         resolved.assert_zone(&[absorb, opt], Zone::Graveyard);
         resolved.assert_life_delta(P0, 3);
         drop(target);
-        assert_complete(&r, if depletion == 1 { 1 } else { 8 });
+        assert_complete(&r, if depletion == 1 { 0 } else { 7 });
     }
 }
 
