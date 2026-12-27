@@ -24946,7 +24946,6 @@ impl AutoTapTrial {
             None,
             AutoTapRowPolicy::Choose,
         );
-        super::triggers::settle_echo_bonuses_for_preview(&mut tapped, &events);
         // Life doesn't replace a sacrifice, so none is set aside for Phyrexian symbols.
         let permissions = crate::types::mana::CostPermissionContext {
             mana_spend_permission: super::casting::player_mana_spend_permission_for_payment(

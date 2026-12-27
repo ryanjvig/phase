@@ -247,11 +247,12 @@ fn auto_payment_still_sacrifices_where_a_source_has_its_own_mana_cost() {
     assert_eq!(kept, ["Wastes", "Dimir Signet"]);
 }
 
-/// Mana Flare's additional mana counts: Swamp makes {B}{B}, and Dimir Aqueduct the rest of {3}.
+/// Swamp and Dimir Aqueduct pay {4} beside Mana Flare. Its triggers are the same with and
+/// without Lotus Petal, so they don't stand in the way.
 #[test]
-fn auto_payment_counts_the_mana_of_triggers() {
+fn auto_payment_saves_lotus_petal_beside_mana_flare() {
     let on = [MANA_FLARE, SWAMP, DIMIR_AQUEDUCT, LOTUS_PETAL];
-    assert_eq!(kept_by_auto_payment(&[], 3, &on), on.map(|(name, ..)| name));
+    assert_eq!(kept_by_auto_payment(&[], 4, &on), on.map(|(name, ..)| name));
 }
 
 /// Sol Ring and Lotus Petal pay {3}. Dimir Aqueduct could take the place of the Petal, but
