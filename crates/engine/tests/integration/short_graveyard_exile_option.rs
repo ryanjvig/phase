@@ -34,6 +34,8 @@ const BOG_WRECKAGE: &str =
 
 const LOTUS_PETAL: &str = "{T}, Sacrifice this artifact: Add one mana of any color.";
 
+const DIMIR_AQUEDUCT: &str = "This land enters tapped.\nWhen this land enters, return a land you control to its owner's hand.\n{T}: Add {U}{B}.";
+
 const PHYREXIAN_ALTAR: &str = "Sacrifice a creature: Add one mana of any color.";
 
 const JACK_O_LANTERN: &str = "{1}, {T}, Sacrifice this artifact: Exile up to one target card from a graveyard. Draw a card.\n{1}, Exile this card from your graveyard: Add one mana of any color.";
@@ -331,6 +333,27 @@ fn lotus_petal_supplies_the_eighth_card() {
     assert_eq!(board.runner.state().objects[&petal].zone, Zone::Exile);
     assert_eq!(tapped_lands(&board), 7);
     assert_eq!(floating_mana(&board.runner), 0);
+}
+
+/// Four Dimir Aqueducts pay {4}{U}{U}{B}{B} alone, but only the sacrificed Lotus
+/// Petal is the eighth card. The payment doesn't save it.
+#[test]
+fn lotus_petal_supplies_the_eighth_card_beside_enough_mana() {
+    let (mut board, ([petal], aqueducts)) = main_phase_board(0, 0, 7, |scenario| {
+        let aqueducts: [ObjectId; 4] = std::array::from_fn(|_| {
+            scenario
+                .add_land_from_oracle(P0, "Dimir Aqueduct", DIMIR_AQUEDUCT)
+                .id()
+        });
+        (lotus_petals::<1>(scenario), aqueducts)
+    });
+    for id in aqueducts {
+        let state = board.runner.state_mut();
+        state.objects.get_mut(&id).unwrap().tapped = false;
+    }
+    resolve_end_step_trigger(&mut board);
+    accept_and_complete(&mut board);
+    assert_eq!(board.runner.state().objects[&petal].zone, Zone::Exile);
 }
 
 /// One Lotus Petal can't make six cards eight. The offer doesn't count the cards
