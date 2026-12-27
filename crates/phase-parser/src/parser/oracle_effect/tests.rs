@@ -81800,6 +81800,22 @@ fn a_paid_chosen_graveyard_cast_is_lowered_as_a_during_resolution_cast() {
         driver_of("You may cast target creature card from your graveyard this turn."),
         CastFromZoneDriver::PER_OBJECT_LINGERING
     );
+    // Bilbo, Thief in the Night (issue #8139): one spell, chosen as the ability
+    // resolves.
+    assert_eq!(
+        driver_of("You may cast an artifact, instant, or sorcery spell from your graveyard."),
+        DuringResolution
+    );
+    // The stated lifetime wins here too.
+    assert_eq!(
+        driver_of("Until end of turn, you may cast a creature spell from your graveyard."),
+        CastFromZoneDriver::PER_OBJECT_LINGERING
+    );
+    // Shaman's Trance: a standing permission for a pool.
+    assert_eq!(
+        driver_of("You may cast spells from other players' graveyards."),
+        CastFromZoneDriver::PER_OBJECT_LINGERING
+    );
 }
 
 /// CR 601.2b + CR 118.8 (issue #8775): "by paying {R}{R} in addition to its

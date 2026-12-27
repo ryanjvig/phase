@@ -45066,7 +45066,8 @@ fn try_parse_cast_effect(lower: &str, ctx: &ParseContext) -> Option<Effect> {
             without_paying,
             alt_ability_cost.is_some(),
             cast_target_is_hand_origin(&filter),
-            cast_target_is_chosen_graveyard_card(rest, &filter),
+            cast_target_is_chosen_graveyard_card(rest, &filter)
+                || cast_names_one_graveyard_spell(rest, &filter),
         );
         // CR 601.2b: "by paying {R}{R} in addition to its other costs" (Ogre
         // Battlecaster). Only the during-resolution paid cast charges it; a
@@ -45192,7 +45193,9 @@ fn cast_target_is_hand_origin(target: &TargetFilter) -> bool {
 ///   (`chosen_graveyard_card`, neither free nor alt-cost: "you may cast target
 ///   instant or sorcery card from your graveyard" — Ogre Battlecaster, Helmut
 ///   Zemo, Toshiro Umezawa, Emet-Selch, the two Chandras' −2, Harness the
-///   Storm). CR 608.2g: the card is cast as the ability resolves, so a sorcery
+///   Storm), or of ONE untargeted spell from there ("you may cast an artifact,
+///   instant, or sorcery spell from your graveyard" — Bilbo, Thief in the
+///   Night). CR 608.2g: the card is cast as the ability resolves, so a sorcery
 ///   granted by an attack trigger is cast in combat and no player receives
 ///   priority in between. The FREE form of the same shape (Torrential
 ///   Gearhulk, Dreadhorde Arcanist) is routed by the resolver's own shape guard
@@ -45315,24 +45318,38 @@ fn cast_origin_is_that_players_graveyard(rest: &str) -> bool {
 /// the graveyard axis; the target-word test is the same
 /// `strip_cast_target_prefix` the Branch-2 producer uses.
 fn cast_target_is_chosen_graveyard_card(rest: &str, target: &TargetFilter) -> bool {
-    fn every_leaf_in_a_graveyard(filter: &TargetFilter) -> bool {
-        match filter {
-            TargetFilter::Typed(tf) => tf.properties.iter().any(|prop| {
-                matches!(
-                    prop,
-                    FilterProp::InZone {
-                        zone: Zone::Graveyard
-                    }
-                )
-            }),
-            TargetFilter::Or { filters } | TargetFilter::And { filters } => {
-                !filters.is_empty() && filters.iter().all(every_leaf_in_a_graveyard)
-            }
-            _ => false,
-        }
-    }
     let names_a_target = strip_cast_target_prefix(rest).len() != rest.len();
     names_a_target && every_leaf_in_a_graveyard(target)
+}
+
+/// CR 608.2d + CR 608.2g: A "cast a <quality> spell from your graveyard" clause
+/// (Bilbo, Thief in the Night) names no target, but one spell all the same: it
+/// is chosen and cast as the ability resolves. The article is what tells it from
+/// a standing permission for a whole pool ("cast spells from other players'
+/// graveyards" (Shaman's Trance)).
+fn cast_names_one_graveyard_spell(rest: &str, target: &TargetFilter) -> bool {
+    alt((tag::<_, _, OracleError<'_>>("a "), tag("an ")))
+        .parse(rest.trim_start())
+        .is_ok()
+        && every_leaf_in_a_graveyard(target)
+}
+
+/// Every leaf of a cast target's filter carries `InZone { Graveyard }`.
+fn every_leaf_in_a_graveyard(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::Typed(tf) => tf.properties.iter().any(|prop| {
+            matches!(
+                prop,
+                FilterProp::InZone {
+                    zone: Zone::Graveyard
+                }
+            )
+        }),
+        TargetFilter::Or { filters } | TargetFilter::And { filters } => {
+            !filters.is_empty() && filters.iter().all(every_leaf_in_a_graveyard)
+        }
+        _ => false,
+    }
 }
 
 fn parse_cast_permission_constraint(lower: &str) -> Option<CastPermissionConstraint> {

@@ -570,16 +570,33 @@ fn is_free_immediate_cast(effect: &Effect) -> bool {
     )
 }
 
-/// CR 608.2g + CR 115.1: an untargeted free cast from a graveyard ("you may
-/// cast an instant or sorcery spell from your graveyard without paying its mana
-/// cost" — Diviner of Mist; "… from that player's graveyard" — Sorcerous Squall)
-/// names no card, so the card is chosen and cast while the ability resolves.
+/// CR 608.2g: a spell cast for its mana cost while the granting ability resolves.
+fn is_paid_immediate_cast(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::CastFromZone {
+            without_paying_mana_cost: false,
+            alt_ability_cost: None,
+            duration: None,
+            mode: crate::types::ability::CardPlayMode::Cast,
+            driver,
+            ..
+        } if driver.is_during_resolution()
+    )
+}
+
+/// CR 608.2g + CR 115.1: an untargeted cast from a graveyard ("you may cast an
+/// instant or sorcery spell from your graveyard without paying its mana cost" —
+/// Diviner of Mist; "… from that player's graveyard" — Sorcerous Squall) names no
+/// card, so the card is chosen and cast while the ability resolves. A cast for the
+/// mana cost (Bilbo, Thief in the Night) is one where the parser gave it the
+/// `DuringResolution` driver; a paid pool without it is a standing permission.
 /// The parser marks the untargeted shape (`TargetChoiceTiming::Resolution`); a
 /// "target … card" cast (Diluvian Primordial's "up to one target") is chosen on
 /// the stack, and choosing none of it casts nothing.
-fn is_free_immediate_graveyard_pick(ability: &ResolvedAbility) -> bool {
+fn is_immediate_graveyard_pick(ability: &ResolvedAbility) -> bool {
     ability.target_choice_timing == crate::types::ability::TargetChoiceTiming::Resolution
-        && is_free_immediate_cast(&ability.effect)
+        && (is_free_immediate_cast(&ability.effect) || is_paid_immediate_cast(&ability.effect))
         && matches!(
             &ability.effect,
             Effect::CastFromZone { target, .. } if target.extract_in_zone() == Some(Zone::Graveyard)
@@ -587,7 +604,7 @@ fn is_free_immediate_graveyard_pick(ability: &ResolvedAbility) -> bool {
 }
 
 /// CR 608.2d: A player can't choose an impossible option. An optional
-/// untargeted free graveyard pick ([`is_free_immediate_graveyard_pick`]) with
+/// untargeted graveyard pick ([`is_immediate_graveyard_pick`]) with
 /// nothing castable can't cast, so the "you may" is declined: accepting it would
 /// record a performed cast and run an "If you do" rider anyway (Jarsyl, Dark
 /// Age Scion intensifying with no spell of its intensity in the graveyard).
@@ -601,7 +618,7 @@ pub(crate) fn graveyard_pick_eligible_is_empty(
     let Effect::CastFromZone { target, .. } = &ability.effect else {
         return None;
     };
-    if !is_free_immediate_graveyard_pick(ability)
+    if !is_immediate_graveyard_pick(ability)
         || ability
             .targets
             .iter()
@@ -1319,9 +1336,9 @@ pub fn resolve(
 
     if target_ids.is_empty() {
         if let Some(source_zone) = target_filter.extract_in_zone() {
-            // CR 608.2g: an untargeted free graveyard cast is picked while this
+            // CR 608.2g: an untargeted graveyard cast is picked while this
             // ability resolves, the way a free cast "from your hand" is.
-            if source_zone == Zone::Hand || is_free_immediate_graveyard_pick(ability) {
+            if source_zone == Zone::Hand || is_immediate_graveyard_pick(ability) {
                 return open_private_zone_cast_selection(
                     state,
                     ability,

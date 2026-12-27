@@ -18,11 +18,12 @@ use engine::game::combat::AttackTarget;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
+use engine::types::card_type::CoreType;
 use engine::types::game_state::{
     CastPaymentMode, CastingVariant, StackEntry, StackEntryKind, WaitingFor,
 };
 use engine::types::identifiers::{CardId, ObjectId};
-use engine::types::mana::ManaCost;
+use engine::types::mana::{ManaColor, ManaCost, ManaCostShard};
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
 
@@ -901,4 +902,141 @@ fn diluvian_primordial_with_no_target_offers_no_graveyard_pick() {
         assert_eq!(offered, choose_target, "target chosen: {choose_target}");
         assert_eq!(runner.state().objects[&theirs].zone, Zone::Graveyard);
     }
+}
+
+const BILBO: &str = "Spells you cast from anywhere other than your hand cost {1} less to cast.\n\
+Whenever Bilbo attacks, you may cast an artifact, instant, or sorcery spell from your graveyard. \
+If an instant or sorcery spell cast this way would be put into your graveyard, exile it instead.";
+
+struct Bilbo {
+    runner: GameRunner,
+    bilbo: ObjectId,
+    artifact: ObjectId,
+    sorcery: ObjectId,
+    creature: ObjectId,
+    theirs: ObjectId,
+}
+
+/// Bilbo with `islands` Islands. The graveyard holds an artifact for {0}, a
+/// sorcery for {2}{U} and a creature.
+fn bilbo_board(islands: usize) -> Bilbo {
+    let mut scenario = GameScenario::new_n_player(2, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    for _ in 0..islands {
+        scenario.add_basic_land(P0, ManaColor::Blue);
+    }
+    let bilbo = scenario
+        .add_creature_from_oracle(P0, "Bilbo, Thief in the Night", 2, 2, BILBO)
+        .id();
+    let artifact = scenario
+        .add_artifact_to_graveyard(P0, "Free Artifact")
+        .with_mana_cost(ManaCost::generic(0))
+        .id();
+    let sorcery = scenario
+        .add_spell_to_graveyard(P0, "Blue Sorcery", false)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 2,
+        })
+        .id();
+    let creature = scenario
+        .add_creature_to_graveyard(P0, "Creature", 2, 2)
+        .id();
+    let theirs = scenario
+        .add_spell_to_graveyard(P1, "Their Instant", true)
+        .id();
+    Bilbo {
+        runner: scenario.build(),
+        bilbo,
+        artifact,
+        sorcery,
+        creature,
+        theirs,
+    }
+}
+
+impl Bilbo {
+    fn attack(&mut self) {
+        self.runner.advance_to_combat();
+        self.runner
+            .declare_attackers(&[(self.bilbo, AttackTarget::Player(P1))])
+            .expect("DeclareAttackers accepted");
+    }
+
+    /// Attack, accept, and return the cards that the pick offers.
+    fn attack_and_accept(&mut self) -> Vec<ObjectId> {
+        self.attack();
+        reach_pick(&mut self.runner, None).expect("the resolution pick opens")
+    }
+
+    /// Choose `card` and pay for it.
+    fn pick(&mut self, card: ObjectId) {
+        self.runner
+            .act(GameAction::SelectCards { cards: vec![card] })
+            .expect("SelectCards accepted");
+        if matches!(
+            self.runner.state().waiting_for,
+            WaitingFor::ManaPayment { .. }
+        ) {
+            self.runner
+                .act(GameAction::PassPriority)
+                .expect("the lands pay");
+        }
+    }
+
+    fn zone(&self, card: ObjectId) -> Zone {
+        self.runner.state().objects[&card].zone
+    }
+
+    fn untapped_lands(&self) -> usize {
+        let state = self.runner.state();
+        state
+            .battlefield
+            .iter()
+            .filter(|id| {
+                let object = &state.objects[id];
+                object.card_types.core_types.contains(&CoreType::Land) && !object.tapped
+            })
+            .count()
+    }
+}
+
+/// Issue #8139: Bilbo's spell is cast for its mana cost, so the trigger offered
+/// nothing. It is chosen and cast as the trigger resolves, in combat, and costs
+/// {1} less. The rider names instants and sorceries.
+#[test]
+fn bilbo_casts_the_chosen_graveyard_spell_for_its_mana_cost() {
+    let mut b = bilbo_board(3);
+    let mut offered = b.attack_and_accept();
+    offered.sort();
+    assert_eq!(offered, [b.artifact, b.sorcery]);
+    let sorcery = b.sorcery;
+    b.pick(sorcery);
+    assert_eq!(b.zone(sorcery), Zone::Stack);
+    assert_eq!(b.runner.state().phase, Phase::DeclareAttackers);
+    assert_eq!(b.untapped_lands(), 1, "{{2}}{{U}} costs {{1}} less");
+    drain(&mut b.runner);
+    assert_eq!(b.zone(sorcery), Zone::Exile);
+    assert_eq!(b.zone(b.artifact), Zone::Graveyard);
+
+    let mut b = bilbo_board(0);
+    b.attack_and_accept();
+    let artifact = b.artifact;
+    b.pick(artifact);
+    drain(&mut b.runner);
+    assert_eq!(b.zone(artifact), Zone::Battlefield);
+}
+
+/// CR 608.2d: Bilbo's controller isn't asked without a spell to cast.
+#[test]
+fn bilbo_does_not_ask_with_only_a_creature_in_the_graveyard() {
+    let mut b = bilbo_board(3);
+    for card in [b.artifact, b.sorcery] {
+        engine::game::zones::move_to_zone(b.runner.state_mut(), card, Zone::Exile, &mut Vec::new());
+    }
+    b.attack();
+    // Panics at a prompt.
+    drain(&mut b.runner);
+    assert_eq!(b.zone(b.creature), Zone::Graveyard);
+    assert_eq!(b.zone(b.theirs), Zone::Graveyard);
 }
