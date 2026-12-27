@@ -24899,6 +24899,18 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_and_resume(
             &excluded_sources,
             CastPaymentMode::Auto,
         ));
+    }
+    // A payment inside a resolution can count a sacrificed permanent (Ultimecia, Time Sorceress
+    // needs eight cards in the graveyard).
+    let in_resolution = matches!(
+        resume,
+        Some(
+            ManaAbilityResume::EffectPayCost { .. }
+                | ManaAbilityResume::OptionalEffectPayment { .. }
+                | ManaAbilityResume::UnlessPayment { .. }
+        )
+    );
+    if resume.is_some() && !in_resolution && parent.is_none() && excluded_penalty.is_none() {
         excluded_sources.extend(needless_sacrifices(
             state,
             player,
@@ -24931,11 +24943,11 @@ struct AutoTapTrial {
     pays: bool,
     /// The permanents that leave the battlefield.
     gone: Vec<ObjectId>,
-    /// After the taps, and after unspent mana where that costs life.
+    /// After the taps, their damage, and unspent mana where that costs life.
     life_left: i32,
-    /// What happened besides tapping for mana: a counter removed, a creature exerted.
-    side_effects: Vec<std::mem::Discriminant<GameEvent>>,
-    /// The sources of the triggers that go on the stack (Manabarbs).
+    /// What happened besides tapping for mana: life lost, a counter removed, a creature exerted.
+    side_effects: Vec<GameEvent>,
+    /// The sources of the triggers (Manabarbs, Overabundance).
     triggers: Vec<ObjectId>,
 }
 
@@ -24995,12 +25007,12 @@ impl AutoTapTrial {
         let mana = pool.map_or(0, |pool| pool.total() as u32);
         let gone = state.battlefield.iter().copied();
         let gone = gone.filter(|id| !tapped.battlefield.contains(id)).collect();
-        let triggers = super::triggers::simulated_action_non_mana_trigger_sources(
+        let triggers = super::triggers::simulated_action_trigger_sources(
             &mut tapped,
             state.deferred_triggers.len(),
             &events,
         );
-        let side_effects = events.iter().filter(|event| {
+        events.retain(|event| {
             !matches!(
                 event,
                 GameEvent::PermanentTapped { .. }
@@ -25008,9 +25020,14 @@ impl AutoTapTrial {
                     | GameEvent::ManaAdded { .. }
                     | GameEvent::ManaAbilityProduced { .. }
                     | GameEvent::AbilityActivated { .. }
+                    // `gone` has these.
+                    | GameEvent::PermanentSacrificed { .. }
+                    | GameEvent::ZoneChanged {
+                        from: Some(Zone::Battlefield),
+                        ..
+                    }
             )
         });
-        let side_effects = side_effects.map(std::mem::discriminant).collect();
         // The damage of a tapped City of Brass is a trigger that still has to resolve.
         let now_tapped = tapped.objects.values().filter(|object| {
             object.tapped
@@ -25049,7 +25066,7 @@ impl AutoTapTrial {
             pays,
             gone,
             life_left,
-            side_effects,
+            side_effects: events,
             triggers,
         }
     }
@@ -25061,7 +25078,6 @@ impl AutoTapTrial {
             some.iter().all(|one| count(some, one) <= count(all, one))
         }
         self.gone.len() < other.gone.len()
-            && self.life_left >= other.life_left
             && part_of(&self.gone, &other.gone)
             && part_of(&self.side_effects, &other.side_effects)
             && part_of(&self.triggers, &other.triggers)
@@ -25133,7 +25149,9 @@ fn sources_that_take_the_last_life(
 /// before a land whose one activation makes two colors. Empty if nothing can be saved.
 ///
 /// Each payment is tried on a copy, because a plan alone can't tell: a source can cost mana
-/// itself (Dimir Signet), or an effect can change what lands make.
+/// itself (Dimir Signet), or an effect can change what lands make. Where a trial could miss a
+/// consequence of the other payment, nothing is saved: a delayed trigger (Don't Move, High Tide)
+/// or unspent mana that costs life (Yurlok of Scorch Thrash).
 fn needless_sacrifices(
     state: &GameState,
     player: PlayerId,
@@ -25154,7 +25172,11 @@ fn needless_sacrifices(
         any.then_some((*id, all))
     });
     let sacrificial: Vec<(ObjectId, bool)> = sacrificial.collect();
-    if sacrificial.is_empty() {
+    if sacrificial.is_empty()
+        || !state.delayed_triggers.is_empty()
+        || super::static_abilities::player_unspent_mana_loss_causes_life_loss(state, player)
+        || super::mana_burn::applies(state)
+    {
         return HashSet::new();
     }
     let trial = |left_out: &HashSet<ObjectId>| {
@@ -25179,11 +25201,12 @@ fn needless_sacrifices(
         .filter(|(id, no_other)| *no_other && !paid.gone.contains(id));
     left_out.extend(spare.map(|(id, _)| id));
     let mut saved = false;
-    // Where one Treasure is needed, the next one is too.
-    let mut needed_names = HashSet::new();
+    // Where one Treasure is needed, the next one is too. Lotus Blossom's counters are its yield.
+    let mut needed = Vec::new();
     for id in paid.gone.clone() {
-        let name = &state.objects[&id].name;
-        if needed_names.contains(name) {
+        let object = &state.objects[&id];
+        let kind = (&object.name, object.counters(Reader::Rule));
+        if needed.contains(&kind) {
             continue;
         }
         left_out.insert(id);
@@ -25194,7 +25217,7 @@ fn needless_sacrifices(
             }
             None => {
                 left_out.remove(&id);
-                needed_names.insert(name);
+                needed.push(kind);
             }
         }
     }
@@ -30811,31 +30834,28 @@ mod tests {
     /// A payment replaces another one only where it takes nothing that the other doesn't.
     #[test]
     fn auto_tap_trial_compares_everything_a_payment_takes() {
-        let untapped = GameEvent::PermanentUntapped {
-            object_id: ObjectId(1),
+        let untapped = |id| GameEvent::PermanentUntapped {
+            object_id: ObjectId(id),
         };
-        let trial = |gone: &[u64], life_left, side_effects: &[&GameEvent], triggers: &[u64]| {
+        let trial = |gone: &[u64], untaps: &[u64], triggers: &[u64]| {
             let ids = |ids: &[u64]| ids.iter().copied().map(ObjectId).collect();
-            let side_effects = side_effects
-                .iter()
-                .map(|event| std::mem::discriminant(*event));
             AutoTapTrial {
                 pays: true,
+                life_left: 1,
                 gone: ids(gone),
-                life_left,
-                side_effects: side_effects.collect(),
+                side_effects: untaps.iter().copied().map(untapped).collect(),
                 triggers: ids(triggers),
             }
         };
-        let paid = trial(&[1, 2], 5, &[&untapped], &[7]);
-        assert!(trial(&[2], 5, &[&untapped], &[7]).takes_less_than(&paid));
-        assert!(trial(&[], 6, &[], &[]).takes_less_than(&paid));
+        let paid = trial(&[1, 2], &[5], &[7]);
+        assert!(trial(&[2], &[5], &[7]).takes_less_than(&paid));
+        assert!(trial(&[], &[], &[]).takes_less_than(&paid));
         for (more, takes) in [
-            ("the same permanents", trial(&[1, 2], 5, &[], &[])),
-            ("another permanent", trial(&[3], 5, &[], &[])),
-            ("life", trial(&[2], 4, &[], &[])),
-            ("a second event", trial(&[2], 5, &[&untapped; 2], &[])),
-            ("another trigger", trial(&[2], 5, &[], &[8])),
+            ("the same permanents", trial(&[1, 2], &[], &[])),
+            ("another permanent", trial(&[3], &[], &[])),
+            ("an event for another permanent", trial(&[2], &[6], &[])),
+            ("a second event", trial(&[2], &[5, 5], &[])),
+            ("another trigger", trial(&[2], &[], &[8])),
         ] {
             assert!(!takes.takes_less_than(&paid), "{more}");
         }

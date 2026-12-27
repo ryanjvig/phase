@@ -11975,9 +11975,9 @@ pub(crate) fn simulated_action_would_queue_non_mana_trigger(
         || events_would_queue_non_mana_trigger(probe, events)
 }
 
-/// The sources of the triggers that [`simulated_action_would_queue_non_mana_trigger`] looks for,
-/// one entry for each trigger.
-pub(crate) fn simulated_action_non_mana_trigger_sources(
+/// The sources of all triggers that a simulated action causes, one entry for each trigger.
+/// `probe` and `deferred_before` as in [`simulated_action_would_queue_non_mana_trigger`].
+pub(crate) fn simulated_action_trigger_sources(
     probe: &mut GameState,
     deferred_before: usize,
     events: &[GameEvent],
@@ -11986,7 +11986,6 @@ pub(crate) fn simulated_action_non_mana_trigger_sources(
     let deferred = probe.deferred_triggers.iter().skip(deferred_before);
     deferred
         .chain(&collected)
-        .filter(|context| context_is_non_mana_trigger(context))
         .map(|context| context.pending.source_id)
         .collect()
 }

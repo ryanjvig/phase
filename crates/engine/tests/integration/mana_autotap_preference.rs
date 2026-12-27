@@ -1,3 +1,5 @@
+use engine::ai_support::legal_actions;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0};
 use engine::types::actions::GameAction;
 use engine::types::counter::CounterType;
@@ -118,6 +120,11 @@ const PEAT_BOG: Permanent = (
     "Land",
     "This land enters tapped with two depletion counters on it.\n{T}, Remove a depletion counter from this land: Add {B}{B}. If there are no depletion counters on this land, sacrifice it.",
 );
+const GEMSTONE_MINE: Permanent = (
+    "Gemstone Mine",
+    "Land",
+    "This land enters with three mining counters on it.\n{T}, Remove a mining counter from this land: Add one mana of any color. If there are no mining counters on this land, sacrifice it.",
+);
 const CRYSTAL_VEIN: Permanent = (
     "Crystal Vein",
     "Land",
@@ -162,6 +169,11 @@ const MANABARBS: Permanent = (
     "Enchantment",
     "Whenever a player taps a land for mana, this enchantment deals 1 damage to that player.",
 );
+const OVERABUNDANCE: Permanent = (
+    "Overabundance",
+    "Enchantment",
+    "Whenever a player taps a land for mana, that player adds one mana of any type that land produced, and this enchantment deals 1 damage to the player.",
+);
 const YURLOK: Permanent = (
     "Yurlok of Scorch Thrash",
     "Creature",
@@ -196,8 +208,10 @@ fn board(
         })
         .collect();
     for (id, permanent) in ids.iter().zip(permanents) {
-        if *permanent == PEAT_BOG {
-            scenario.with_counter(*id, CounterType::Generic("depletion".to_owned()), 2);
+        for (land, counter, count) in [(PEAT_BOG, "depletion", 2), (GEMSTONE_MINE, "mining", 1)] {
+            if *permanent == land {
+                scenario.with_counter(*id, CounterType::Generic(counter.to_owned()), count);
+            }
         }
     }
     scenario.add_card_to_library_top(P0, "Island");
@@ -217,28 +231,62 @@ fn kept(state: &GameState, ids: &[ObjectId]) -> Vec<String> {
         .collect()
 }
 
-/// Cast "You gain 1 life." for `cost` by automatic payment. The permanents that stay.
+/// "You gain 1 life." for this cost.
+fn witness(scenario: &mut GameScenario, shards: &[ManaCostShard], generic: u32) -> ObjectId {
+    scenario
+        .add_spell_to_hand_from_oracle(P0, "Auto-pay Witness", false, "You gain 1 life.")
+        .with_mana_cost(ManaCost::Cost {
+            shards: shards.to_vec(),
+            generic,
+        })
+        .id()
+}
+
+/// Cast [`witness`] by automatic payment. The permanents that stay.
 fn kept_by_auto_payment(shards: &[ManaCostShard], generic: u32, on: &[Permanent]) -> Vec<String> {
-    let (mut runner, ids, spell) = board(on, |scenario| {
-        scenario
-            .add_spell_to_hand_from_oracle(P0, "Auto-pay Witness", false, "You gain 1 life.")
-            .with_mana_cost(ManaCost::Cost {
-                shards: shards.to_vec(),
-                generic,
-            })
-            .id()
-    });
+    let (mut runner, ids, spell) = board(on, |scenario| witness(scenario, shards, generic));
     let outcome = runner.cast(spell).resolve();
     outcome.assert_zone(&[spell], Zone::Graveyard);
     outcome.assert_life_delta(P0, 1);
     kept(outcome.state(), &ids)
 }
 
-/// CR 701.21a: Dimir Aqueduct alone pays {2}. Lotus Petal isn't given up beside it.
+/// CR 701.21a: Dimir Aqueduct alone pays {2}. Lotus Petal isn't given up beside it. Mind Stone is
+/// cast with the action that the engine offers, and the payment is read while it is on the stack.
 #[test]
 fn auto_payment_taps_a_two_mana_land_before_it_sacrifices_lotus_petal() {
-    let kept = kept_by_auto_payment(&[], 2, &[DIMIR_AQUEDUCT, LOTUS_PETAL]);
-    assert_eq!(kept, ["Dimir Aqueduct", "Lotus Petal"]);
+    let (mut runner, ids, mind_stone) = board(&[DIMIR_AQUEDUCT, LOTUS_PETAL], |scenario| {
+        scenario
+            .add_spell_to_hand(P0, "Mind Stone", false)
+            .as_artifact()
+            .from_oracle_text(MIND_STONE.2)
+            .with_mana_cost(ManaCost::generic(2))
+            .id()
+    });
+    let mut offered = legal_actions(runner.state());
+    offered.retain(|action| {
+        matches!(action, GameAction::CastSpell { object_id, .. } if *object_id == mind_stone)
+    });
+    assert!(
+        matches!(
+            offered[..],
+            [GameAction::CastSpell {
+                payment_mode: CastPaymentMode::Auto,
+                ..
+            }]
+        ),
+        "{offered:?}"
+    );
+    runner.act(offered.remove(0)).unwrap();
+    let state = runner.state();
+    assert_eq!(state.objects[&mind_stone].zone, Zone::Stack);
+    assert_eq!(kept(state, &ids), ["Dimir Aqueduct", "Lotus Petal"]);
+    assert_eq!(
+        ids.iter()
+            .map(|id| state.objects[id].tapped)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
 }
 
 /// A permanent that the payment wouldn't use doesn't take the place of the one it keeps.
@@ -262,6 +310,29 @@ fn auto_payment_uses_the_other_ability_of_a_land() {
 fn auto_payment_sacrifices_only_as_many_permanents_as_it_needs() {
     let kept = kept_by_auto_payment(&[], 3, &[DIMIR_AQUEDUCT, LOTUS_PETAL, LOTUS_PETAL]);
     assert_eq!(kept, ["Dimir Aqueduct", "Lotus Petal"]);
+}
+
+/// {4} is Dimir Aqueduct and the Lotus Blossom with two petal counters. The one with a single
+/// counter stays, although the first one is needed.
+#[test]
+fn auto_payment_tells_lotus_blossoms_apart_by_their_counters() {
+    let lotus_blossom = (
+        "Lotus Blossom",
+        "Artifact",
+        "At the beginning of your upkeep, you may put a petal counter on this artifact.\n{T}, Sacrifice this artifact: Add X mana of any one color, where X is the number of petal counters on this artifact.",
+    );
+    let on = [lotus_blossom, lotus_blossom, DIMIR_AQUEDUCT];
+    let (mut runner, ids, spell) = board(&on, |scenario| witness(scenario, &[], 4));
+    for (id, count) in [(ids[0], 2), (ids[1], 1)] {
+        let object = runner.state_mut().objects.get_mut(&id).unwrap();
+        object
+            .counters_mut(Reader::Outside)
+            .insert(CounterType::Generic("petal".to_owned()), count);
+    }
+    let outcome = runner.cast(spell).resolve();
+    let state = outcome.state();
+    assert_eq!(state.objects[&ids[0]].zone, Zone::Graveyard);
+    assert_eq!(state.objects[&ids[1]].zone, Zone::Battlefield);
 }
 
 /// Only Lotus Petal makes the green mana of {2}{G}, so it goes and Blood Pet stays.
@@ -296,16 +367,19 @@ fn auto_payment_saves_lotus_petal_beside_mana_flare() {
 }
 
 /// Sol Ring and Lotus Petal pay {3}. Dimir Aqueduct could take the place of the Petal, but
-/// Manabarbs would deal 1 damage for it.
+/// Manabarbs would deal 1 damage for it. So would Overabundance, whose trigger is a mana ability.
 #[test]
 fn auto_payment_does_not_cause_a_trigger_to_save_lotus_petal() {
-    let kept = kept_by_auto_payment(&[], 3, &[MANABARBS, SOL_RING, DIMIR_AQUEDUCT, LOTUS_PETAL]);
-    assert_eq!(kept, ["Manabarbs", "Sol Ring", "Dimir Aqueduct"]);
+    for enchantment in [MANABARBS, OVERABUNDANCE] {
+        let on = [enchantment, SOL_RING, DIMIR_AQUEDUCT, LOTUS_PETAL];
+        let kept = kept_by_auto_payment(&[], 3, &on);
+        assert_eq!(kept, [enchantment.0, "Sol Ring", "Dimir Aqueduct"]);
+    }
 }
 
-/// Yurlok makes the player lose life for unspent mana, and Dimir Aqueduct would leave one.
+/// Yurlok makes the player lose life for unspent mana, so the payment is main's there.
 #[test]
-fn auto_payment_does_not_leave_mana_that_costs_life_to_save_lotus_petal() {
+fn auto_payment_saves_nothing_where_unspent_mana_costs_life() {
     let on = [SWAMP, DIMIR_AQUEDUCT, LOTUS_PETAL];
     assert_eq!(kept_by_auto_payment(&[], 2, &on), on.map(|(name, ..)| name));
     let kept = kept_by_auto_payment(&[], 2, &[YURLOK, SWAMP, DIMIR_AQUEDUCT, LOTUS_PETAL]);
@@ -313,10 +387,56 @@ fn auto_payment_does_not_leave_mana_that_costs_life_to_save_lotus_petal() {
 }
 
 /// Peat Bog could take the place of Lotus Petal, but it has only two depletion counters.
+/// Gemstone Mine loses its last counter for {1}, and Peat Bog doesn't lose one in its place.
 #[test]
-fn auto_payment_does_not_spend_a_counter_to_save_lotus_petal() {
-    let kept = kept_by_auto_payment(&[], 3, &[DIMIR_AQUEDUCT, PEAT_BOG, LOTUS_PETAL]);
-    assert_eq!(kept, ["Dimir Aqueduct", "Peat Bog"]);
+fn auto_payment_does_not_spend_a_counter_to_save_a_sacrifice() {
+    for (cost, on) in [
+        (3, vec![PEAT_BOG, DIMIR_AQUEDUCT, LOTUS_PETAL]),
+        (1, vec![PEAT_BOG, GEMSTONE_MINE, LOTUS_PETAL]),
+    ] {
+        let (mut runner, ids, spell) = board(&on, |scenario| witness(scenario, &[], cost));
+        let outcome = runner.cast(spell).resolve();
+        let peat_bog = &outcome.state().objects[&ids[0]];
+        assert!(!peat_bog.tapped, "{on:?}");
+        assert_eq!(
+            peat_bog.counters(Reader::Outside).values().sum::<u32>(),
+            2,
+            "{on:?}"
+        );
+        assert_eq!(kept(outcome.state(), &ids).len(), 2, "{on:?}");
+    }
+}
+
+/// Don't Move destroys the next creature that becomes tapped. Lotus Petal is sacrificed, and
+/// Gyre Engineer isn't tapped to save it.
+#[test]
+fn auto_payment_saves_nothing_beside_a_delayed_trigger() {
+    let plains = ("Plains", "Land", "{T}: Add {W}.");
+    let gyre_engineer = ("Gyre Engineer", "Creature", "{T}: Add {G}{U}.");
+    let on = [
+        gyre_engineer,
+        LOTUS_PETAL,
+        plains,
+        plains,
+        plains,
+        plains,
+        plains,
+    ];
+    let mut second = None;
+    let (mut runner, ids, dont_move) = board(&on, |scenario| {
+        second = Some(witness(scenario, &[], 1));
+        let text = "Destroy all tapped creatures. Until your next turn, whenever a creature becomes tapped, destroy it.";
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Don't Move", false, text)
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::White; 2],
+                generic: 3,
+            })
+            .id()
+    });
+    runner.cast(dont_move).resolve();
+    let outcome = runner.cast(second.unwrap()).resolve();
+    assert_eq!(kept(outcome.state(), &ids[..2]), ["Gyre Engineer"]);
 }
 
 /// An ability's cost is paid in the same way: {1} of Mind Stone comes from the Aqueduct.
@@ -349,7 +469,7 @@ fn auto_payment_leaves_the_sacrifice_that_the_spell_costs() {
     assert_eq!(kept(outcome.state(), &ids), ["Swamp", "Lotus Petal"]);
 }
 
-/// `on` at `life`, with "You gain 1 life." in hand.
+/// `on` at `life`, with a [`witness`] in hand.
 fn board_at_low_life(
     life: i32,
     shards: &[ManaCostShard],
@@ -358,13 +478,7 @@ fn board_at_low_life(
 ) -> (GameRunner, Vec<ObjectId>, ObjectId) {
     board(on, |scenario| {
         scenario.with_life(P0, life);
-        scenario
-            .add_spell_to_hand_from_oracle(P0, "Auto-pay Witness", false, "You gain 1 life.")
-            .with_mana_cost(ManaCost::Cost {
-                shards: shards.to_vec(),
-                generic,
-            })
-            .id()
+        witness(scenario, shards, generic)
     })
 }
 
