@@ -122,6 +122,22 @@ const CRYSTAL_VEIN: Permanent = (
     "Land",
     "{T}: Add {C}.\n{T}, Sacrifice this land: Add {C}{C}.",
 );
+const ANCIENT_TOMB: Permanent = (
+    "Ancient Tomb",
+    "Land",
+    "{T}: Add {C}{C}. This land deals 2 damage to you.",
+);
+const CITY_OF_BRASS: Permanent = (
+    "City of Brass",
+    "Land",
+    "Whenever this land becomes tapped, it deals 1 damage to you.\n{T}: Add one mana of any color.",
+);
+const MANA_CONFLUENCE: Permanent = ("Mana Confluence", "Land", MANA_CONFLUENCE_ORACLE);
+const TREASURE: Permanent = (
+    "Treasure",
+    "Artifact",
+    "{T}, Sacrifice this token: Add one mana of any color.",
+);
 const MANABARBS: Permanent = (
     "Manabarbs",
     "Enchantment",
@@ -312,4 +328,63 @@ fn auto_payment_leaves_the_sacrifice_that_the_spell_costs() {
     let outcome = runner.cast(rites).sacrifice_with(&[ids[0]]).resolve();
     outcome.assert_zone(&[rites], Zone::Graveyard);
     assert_eq!(kept(outcome.state(), &ids), ["Swamp", "Lotus Petal"]);
+}
+
+/// Cast "You gain 1 life." at `life` by automatic payment. The permanents that stay untapped, and
+/// the life that is left.
+fn paid_at_low_life(
+    life: i32,
+    shards: &[ManaCostShard],
+    generic: u32,
+    on: &[Permanent],
+) -> (Vec<String>, i32) {
+    let (mut runner, ids, spell) = board(on, |scenario| {
+        scenario.with_life(P0, life);
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Auto-pay Witness", false, "You gain 1 life.")
+            .with_mana_cost(ManaCost::Cost {
+                shards: shards.to_vec(),
+                generic,
+            })
+            .id()
+    });
+    let outcome = runner.cast(spell).commit();
+    let state = outcome.state();
+    let untapped: Vec<_> = ids
+        .into_iter()
+        .filter(|id| !state.objects[id].tapped)
+        .collect();
+    (kept(state, &untapped), state.players[0].life)
+}
+
+/// CR 704.5a: At 2 life, Ancient Tomb would end the game, and the two Swamps pay {2} as well.
+#[test]
+fn auto_payment_leaves_the_last_life() {
+    let on = [ANCIENT_TOMB, SWAMP, SWAMP];
+    assert_eq!(
+        paid_at_low_life(2, &[], 2, &on),
+        (vec!["Ancient Tomb".to_owned()], 2)
+    );
+    // At 3 life, the Tomb is tapped as before.
+    assert_eq!(paid_at_low_life(3, &[], 2, &on).1, 1);
+    // One Tomb is needed for {3}, and the other one would take the last life.
+    let on = [ANCIENT_TOMB, ANCIENT_TOMB, SWAMP];
+    assert_eq!(
+        paid_at_low_life(4, &[], 3, &on),
+        (vec!["Ancient Tomb".to_owned()], 2)
+    );
+}
+
+/// The last life goes before a Treasure: at 1 life, Mana Confluence and City of Brass, whose
+/// damage is a trigger, stay untapped. At 2 life, the Treasures do.
+#[test]
+fn auto_payment_sacrifices_a_treasure_for_the_last_life() {
+    for land in [MANA_CONFLUENCE, CITY_OF_BRASS] {
+        let on = [land, TREASURE, TREASURE, TREASURE];
+        let (untapped, life) = paid_at_low_life(1, &[ManaCostShard::Black], 0, &on);
+        assert_eq!(untapped, [land.0, "Treasure", "Treasure"]);
+        assert_eq!(life, 1);
+        let (untapped, _) = paid_at_low_life(2, &[ManaCostShard::Black], 0, &on);
+        assert_eq!(untapped, ["Treasure"; 3]);
+    }
 }

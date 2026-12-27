@@ -2200,7 +2200,10 @@ pub(crate) fn mana_ability_penalty(ability: &AbilityDefinition) -> ManaSourcePen
 /// Returns `Some(amount)` when at least one such trigger is found (summed the
 /// same way `chain_harms_controller_amount` sums a single chain), `None` when
 /// the object carries no self-referential harmful `Taps` trigger.
-fn object_self_tap_harm_amount(state: &GameState, object_id: ObjectId) -> Option<Option<u16>> {
+pub(super) fn object_self_tap_harm_amount(
+    state: &GameState,
+    object_id: ObjectId,
+) -> Option<Option<u16>> {
     let obj = state.objects.get(&object_id)?;
     let source_context = trigger_source_context_for_latch(state, obj);
     let mut harm_amounts = obj

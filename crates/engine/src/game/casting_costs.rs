@@ -24879,6 +24879,15 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_and_resume(
     // on an attack. What is offered asks whether a payment can be made, and the answer is the
     // same.
     if resume.is_some() && parent.is_none() && excluded_penalty.is_none() {
+        // Life comes first: a sacrifice can be needed to keep the last of it.
+        excluded_sources.extend(sources_that_take_the_last_life(
+            state,
+            player,
+            cost,
+            deprioritize_source,
+            payment_context,
+            &excluded_sources,
+        ));
         excluded_sources.extend(needless_sacrifices(
             state,
             player,
@@ -24970,6 +24979,17 @@ impl AutoTapTrial {
             let unspent = (pool.total() as u32).saturating_sub(cost.mana_value());
             life_left -= unspent as i32;
         }
+        // The damage of a tapped City of Brass is a trigger that still has to resolve.
+        let now_tapped = tapped.objects.values().filter(|object| {
+            object.tapped
+                && state
+                    .objects
+                    .get(&object.id)
+                    .is_some_and(|before| !before.tapped)
+        });
+        let harm = now_tapped
+            .filter_map(|object| mana_sources::object_self_tap_harm_amount(state, object.id)?);
+        life_left -= harm.map(i32::from).sum::<i32>();
         let triggers = super::triggers::simulated_action_non_mana_trigger_sources(
             &mut tapped,
             state.deferred_triggers.len(),
@@ -25004,6 +25024,57 @@ impl AutoTapTrial {
             && part_of(&self.gone, &other.gone)
             && part_of(&self.side_effects, &other.side_effects)
             && part_of(&self.triggers, &other.triggers)
+    }
+}
+
+/// CR 601.2g + CR 704.5a: The sources that the payment of `cost` leaves out, so that it doesn't
+/// take the player's last life where the other sources can pay (Ancient Tomb beside two Islands).
+/// Empty if every payment that is found takes it.
+fn sources_that_take_the_last_life(
+    state: &GameState,
+    player: PlayerId,
+    cost: &ManaCost,
+    source_id: Option<ObjectId>,
+    payment_context: Option<&PaymentContext<'_>>,
+    excluded_sources: &HashSet<ObjectId>,
+) -> HashSet<ObjectId> {
+    let sources = state.battlefield.iter().filter_map(|id| {
+        let object = state.objects.get(id)?;
+        let abilities = object.abilities.iter();
+        let life = abilities
+            .filter(|ability| mana_abilities::is_mana_ability(ability))
+            .map(|ability| mana_sources::object_mana_ability_penalty(state, *id, ability))
+            .map(|penalty| penalty.expected_life_cost());
+        let life = life.max().filter(|life| *life > 0)?;
+        (object.controller == player && !object.tapped).then_some((std::cmp::Reverse(life), *id))
+    });
+    let mut sources: Vec<_> = sources.collect();
+    let most: u32 = sources.iter().map(|(life, _)| life.0).sum();
+    let enough_life = i64::from(most) < i64::from(super::players::team_life_total(state, player));
+    if enough_life || super::sba::player_has_cant_lose(state, player) {
+        return HashSet::new();
+    }
+    // Those that take most are left out first, and those that the payment needs are put back.
+    sources.sort_unstable();
+    let mut left_out = excluded_sources.clone();
+    let mut sources = sources.into_iter().map(|(_, id)| id);
+    let mut last = None;
+    loop {
+        match AutoTapTrial::new(state, player, cost, source_id, payment_context, &left_out) {
+            Some(paid) if paid.life_left > 0 => return left_out,
+            Some(_) => {}
+            None => {
+                let Some(needed) = last else {
+                    return HashSet::new();
+                };
+                left_out.remove(&needed);
+            }
+        }
+        last = sources.next();
+        let Some(id) = last else {
+            return HashSet::new();
+        };
+        left_out.insert(id);
     }
 }
 
