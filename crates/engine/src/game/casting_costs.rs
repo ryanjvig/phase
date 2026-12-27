@@ -25020,8 +25020,9 @@ impl AutoTapTrial {
 /// Each payment is tried on a copy, because a plan alone can't tell: a source can cost mana
 /// itself (Dimir Signet), or an effect can change what lands make. Where a trial could miss a
 /// consequence of the other payment, nothing is saved: a delayed trigger (Don't Move, High Tide),
-/// unspent mana that costs life (Yurlok of Scorch Thrash), or a cost that exiles cards from the
-/// graveyard after the mana is paid (Winter, Cursed Rider).
+/// unspent mana that costs life (Yurlok of Scorch Thrash), or a source with a cost that exiles
+/// cards from the graveyard, where the sacrificed permanent may be one of them (Winter, Cursed
+/// Rider).
 fn needless_sacrifices(
     state: &GameState,
     player: PlayerId,
