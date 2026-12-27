@@ -1041,6 +1041,26 @@ fn winter_opens_the_mana_window_when_automatic_payment_leaves_nothing_to_exile()
     b.resolve();
 }
 
+/// Two Dimir Aqueducts pay the mana alone, but automatic payment sacrifices the Petal too. It
+/// isn't saved here, because Winter exiles it.
+#[test]
+fn automatic_payment_keeps_nothing_that_winter_exiles() {
+    let (mut b, extra) = board_with(WINTER, &[], &[], |s| {
+        permanents(s, &["Dimir Aqueduct", "Dimir Aqueduct", PETAL])
+    });
+    for land in &extra[..2] {
+        let land = b.runner.state_mut().objects.get_mut(land).unwrap();
+        land.tapped = false;
+    }
+    let petal = extra[2];
+    b.activate();
+    assert_eq!(b.x_range(), (0, 1));
+    b.choose_x(1);
+    assert_eq!(b.exile_prompt(), (vec![petal], 1));
+    b.exile(&[petal]);
+    b.resolve();
+}
+
 /// In the mana window, passing with an unused Petal is fine when the payment itself needs it.
 #[test]
 fn winter_manual_payment_may_sacrifice_the_petal_by_itself() {

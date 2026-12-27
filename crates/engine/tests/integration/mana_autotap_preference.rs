@@ -367,14 +367,48 @@ fn auto_payment_saves_lotus_petal_beside_mana_flare() {
 }
 
 /// Sol Ring and Lotus Petal pay {3}. Dimir Aqueduct could take the place of the Petal, but
-/// Manabarbs would deal 1 damage for it. So would Overabundance, whose trigger is a mana ability.
+/// Manabarbs would deal 1 damage for it.
 #[test]
 fn auto_payment_does_not_cause_a_trigger_to_save_lotus_petal() {
-    for enchantment in [MANABARBS, OVERABUNDANCE] {
-        let on = [enchantment, SOL_RING, DIMIR_AQUEDUCT, LOTUS_PETAL];
-        let kept = kept_by_auto_payment(&[], 3, &on);
-        assert_eq!(kept, [enchantment.0, "Sol Ring", "Dimir Aqueduct"]);
-    }
+    let kept = kept_by_auto_payment(&[], 3, &[MANABARBS, SOL_RING, DIMIR_AQUEDUCT, LOTUS_PETAL]);
+    assert_eq!(kept, ["Manabarbs", "Sol Ring", "Dimir Aqueduct"]);
+}
+
+/// Tinder Wall pays {R}. Azorius Chancery and Celestial Prism could, but Overabundance would deal
+/// 1 damage for the land, although its trigger is a mana ability.
+#[test]
+fn auto_payment_does_not_cause_a_mana_trigger_to_save_tinder_wall() {
+    let on = [
+        OVERABUNDANCE,
+        (
+            "Tinder Wall",
+            "Creature",
+            "Defender\nSacrifice this creature: Add {R}{R}.",
+        ),
+        ("Azorius Chancery", "Land", "{T}: Add {W}{U}."),
+        (
+            "Celestial Prism",
+            "Artifact",
+            "{2}, {T}: Add one mana of any color.",
+        ),
+    ];
+    let (mut runner, ids, spell) =
+        board(&on, |scenario| witness(scenario, &[ManaCostShard::Red], 0));
+    let outcome = runner.cast(spell).commit();
+    assert_eq!(outcome.state().players[0].life, 20);
+    assert_eq!(kept(outcome.state(), &ids).len(), 3);
+}
+
+/// Korvold draws a card when Lotus Petal is sacrificed, so it isn't saved.
+#[test]
+fn auto_payment_does_not_lose_a_trigger_to_save_lotus_petal() {
+    let korvold = (
+        "Korvold, Fae-Cursed King",
+        "Creature",
+        "Whenever you sacrifice a permanent, put a +1/+1 counter on Korvold and draw a card.",
+    );
+    let kept = kept_by_auto_payment(&[], 2, &[korvold, DIMIR_AQUEDUCT, LOTUS_PETAL]);
+    assert_eq!(kept, ["Korvold, Fae-Cursed King", "Dimir Aqueduct"]);
 }
 
 /// Yurlok makes the player lose life for unspent mana, so the payment is main's there.
