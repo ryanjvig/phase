@@ -1,7 +1,8 @@
 use engine::game::scenario::{GameRunner, GameScenario, P0};
+use engine::types::actions::GameAction;
 use engine::types::counter::CounterType;
 use engine::types::events::GameEvent;
-use engine::types::game_state::GameState;
+use engine::types::game_state::{CastPaymentMode, GameState, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType};
 use engine::types::phase::Phase;
@@ -138,6 +139,12 @@ const TREASURE: Permanent = (
     "Artifact",
     "{T}, Sacrifice this token: Add one mana of any color.",
 );
+const SHIVAN_REEF: Permanent = (
+    "Shivan Reef",
+    "Land",
+    "{T}: Add {C}.\n{T}: Add {U} or {R}. This land deals 1 damage to you.",
+);
+const LLANOWAR_ELVES: Permanent = ("Llanowar Elves", "Creature", "{T}: Add {G}.");
 const MANABARBS: Permanent = (
     "Manabarbs",
     "Enchantment",
@@ -330,15 +337,14 @@ fn auto_payment_leaves_the_sacrifice_that_the_spell_costs() {
     assert_eq!(kept(outcome.state(), &ids), ["Swamp", "Lotus Petal"]);
 }
 
-/// Cast "You gain 1 life." at `life` by automatic payment. The permanents that stay untapped, and
-/// the life that is left.
-fn paid_at_low_life(
+/// `on` at `life`, with "You gain 1 life." in hand.
+fn board_at_low_life(
     life: i32,
     shards: &[ManaCostShard],
     generic: u32,
     on: &[Permanent],
-) -> (Vec<String>, i32) {
-    let (mut runner, ids, spell) = board(on, |scenario| {
+) -> (GameRunner, Vec<ObjectId>, ObjectId) {
+    board(on, |scenario| {
         scenario.with_life(P0, life);
         scenario
             .add_spell_to_hand_from_oracle(P0, "Auto-pay Witness", false, "You gain 1 life.")
@@ -347,44 +353,116 @@ fn paid_at_low_life(
                 generic,
             })
             .id()
-    });
+    })
+}
+
+/// The permanents that stay untapped, and the life that is left, after an automatic payment.
+fn paid_at_low_life(
+    life: i32,
+    shards: &[ManaCostShard],
+    generic: u32,
+    on: &[Permanent],
+) -> (Vec<String>, i32) {
+    let (mut runner, ids, spell) = board_at_low_life(life, shards, generic, on);
     let outcome = runner.cast(spell).commit();
     let state = outcome.state();
-    let untapped: Vec<_> = ids
-        .into_iter()
-        .filter(|id| !state.objects[id].tapped)
-        .collect();
+    let untapped = ids.into_iter().filter(|id| !state.objects[id].tapped);
+    let untapped: Vec<_> = untapped.collect();
     (kept(state, &untapped), state.players[0].life)
 }
 
-/// CR 704.5a: At 2 life, Ancient Tomb would end the game, and the two Swamps pay {2} as well.
+/// CR 704.5a: Automatic payment leaves out the sources that would take the last life.
 #[test]
 fn auto_payment_leaves_the_last_life() {
-    let on = [ANCIENT_TOMB, SWAMP, SWAMP];
-    assert_eq!(
-        paid_at_low_life(2, &[], 2, &on),
-        (vec!["Ancient Tomb".to_owned()], 2)
-    );
-    // At 3 life, the Tomb is tapped as before.
-    assert_eq!(paid_at_low_life(3, &[], 2, &on).1, 1);
-    // One Tomb is needed for {3}, and the other one would take the last life.
-    let on = [ANCIENT_TOMB, ANCIENT_TOMB, SWAMP];
-    assert_eq!(
-        paid_at_low_life(4, &[], 3, &on),
-        (vec!["Ancient Tomb".to_owned()], 2)
-    );
+    const TOMB: Permanent = ANCIENT_TOMB;
+    const CONFLUENCE: Permanent = MANA_CONFLUENCE;
+    let boards: [(i32, u32, &[Permanent], &[&str], i32); 7] = [
+        // The two Swamps pay as well. At 3 life, the Tomb is tapped as before.
+        (2, 2, &[TOMB, SWAMP, SWAMP], &["Ancient Tomb"], 2),
+        (3, 2, &[TOMB, SWAMP, SWAMP], &["Swamp", "Swamp"], 1),
+        // One of the Tombs is needed.
+        (4, 3, &[TOMB, TOMB, SWAMP], &["Ancient Tomb"], 2),
+        // The source that takes most is left out, unless the others don't pay without it.
+        (
+            3,
+            3,
+            &[TOMB, CONFLUENCE, DIMIR_AQUEDUCT],
+            &["Ancient Tomb"],
+            2,
+        ),
+        (
+            3,
+            4,
+            &[TOMB, CONFLUENCE, DIMIR_AQUEDUCT],
+            &["Mana Confluence"],
+            1,
+        ),
+        // Shivan Reef makes {C} without harm.
+        (
+            1,
+            2,
+            &[LLANOWAR_ELVES, SHIVAN_REEF, CONFLUENCE],
+            &["Mana Confluence"],
+            1,
+        ),
+        // Without the Tomb, the first Confluence takes the life that the second one would need.
+        (
+            1,
+            3,
+            &[DIMIR_AQUEDUCT, SWAMP, CONFLUENCE, CONFLUENCE, TOMB],
+            &["Mana Confluence", "Mana Confluence", "Ancient Tomb"],
+            1,
+        ),
+    ];
+    for (life, generic, on, untapped, left) in boards {
+        let (names, life_left) = paid_at_low_life(life, &[], generic, on);
+        assert_eq!(names, untapped, "{{{generic}}} at {life} life");
+        assert_eq!(life_left, left);
+    }
 }
 
 /// The last life goes before a Treasure: at 1 life, Mana Confluence and City of Brass, whose
 /// damage is a trigger, stay untapped. At 2 life, the Treasures do.
 #[test]
 fn auto_payment_sacrifices_a_treasure_for_the_last_life() {
+    let black = [ManaCostShard::Black];
     for land in [MANA_CONFLUENCE, CITY_OF_BRASS] {
         let on = [land, TREASURE, TREASURE, TREASURE];
-        let (untapped, life) = paid_at_low_life(1, &[ManaCostShard::Black], 0, &on);
+        let (untapped, life) = paid_at_low_life(1, &black, 0, &on);
         assert_eq!(untapped, [land.0, "Treasure", "Treasure"]);
         assert_eq!(life, 1);
-        let (untapped, _) = paid_at_low_life(2, &[ManaCostShard::Black], 0, &on);
+        let (untapped, _) = paid_at_low_life(2, &black, 0, &on);
         assert_eq!(untapped, ["Treasure"; 3]);
+    }
+}
+
+/// {2}{B} needs a sacrifice, so the player chooses the Treasures. Until then, nothing taps Mana
+/// Confluence at 1 life, and at 2 life it saves a Treasure.
+#[test]
+fn the_last_life_goes_before_treasures_that_the_player_sacrifices() {
+    let on = [MANA_CONFLUENCE, TREASURE, TREASURE, TREASURE];
+    for (life, tapped) in [(1, false), (2, true)] {
+        let (mut runner, ids, spell) = board_at_low_life(life, &[ManaCostShard::Black], 2, &on);
+        let card_id = runner.state().objects[&spell].card_id;
+        runner
+            .act(GameAction::CastSpell {
+                object_id: spell,
+                card_id,
+                targets: vec![],
+                payment_mode: CastPaymentMode::AutoExceptSacrificialMana,
+            })
+            .expect("the player can cast the spell");
+        let state = runner.state();
+        let WaitingFor::ManaSourceSelection { options, .. } = &state.waiting_for else {
+            panic!(
+                "the player chooses a sacrifice, got {:?}",
+                state.waiting_for
+            );
+        };
+        assert!(ids[1..]
+            .iter()
+            .all(|id| options.iter().any(|option| option.source.object_id == *id)));
+        assert_eq!(state.objects[&ids[0]].tapped, tapped);
+        assert_eq!(state.players[0].life, 1);
     }
 }
