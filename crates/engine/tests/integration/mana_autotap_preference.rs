@@ -361,8 +361,20 @@ fn auto_payment_does_not_cause_a_mana_trigger_to_save_tinder_wall() {
     let (mut runner, ids, spell) =
         board(&on, |scenario| witness(scenario, &[ManaCostShard::Red], 0));
     let outcome = runner.cast(spell).commit();
-    outcome.assert_life_delta(P0, 0);
+    assert_eq!(outcome.state().players[0].life, 20);
     assert_eq!(kept(outcome.state(), &ids).len(), 3);
+}
+
+/// Korvold draws a card when Lotus Petal is sacrificed, so it isn't saved.
+#[test]
+fn auto_payment_does_not_lose_a_trigger_to_save_lotus_petal() {
+    let korvold = (
+        "Korvold, Fae-Cursed King",
+        "Creature",
+        "Whenever you sacrifice a permanent, put a +1/+1 counter on Korvold and draw a card.",
+    );
+    let kept = kept_by_auto_payment(&[], 2, &[korvold, DIMIR_AQUEDUCT, LOTUS_PETAL]);
+    assert_eq!(kept, ["Korvold, Fae-Cursed King", "Dimir Aqueduct"]);
 }
 
 /// Yurlok makes the player lose life for unspent mana, so the payment is main's there.

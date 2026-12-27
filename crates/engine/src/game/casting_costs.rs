@@ -24997,16 +24997,19 @@ impl AutoTapTrial {
         })
     }
 
-    /// Whether this payment takes less than `other`, and nothing that `other` doesn't take.
+    /// Whether this payment keeps a permanent that `other` takes, and all else is the same.
     fn takes_less_than(&self, other: &Self) -> bool {
-        fn part_of<T: PartialEq>(some: &[T], all: &[T]) -> bool {
+        fn same<T: PartialEq>(some: &[T], others: &[T]) -> bool {
             let count = |list: &[T], one: &T| list.iter().filter(|item| *item == one).count();
-            some.iter().all(|one| count(some, one) <= count(all, one))
+            some.len() == others.len()
+                && some
+                    .iter()
+                    .all(|one| count(some, one) == count(others, one))
         }
         self.gone.len() < other.gone.len()
-            && part_of(&self.gone, &other.gone)
-            && part_of(&self.side_effects, &other.side_effects)
-            && part_of(&self.triggers, &other.triggers)
+            && self.gone.iter().all(|id| other.gone.contains(id))
+            && same(&self.side_effects, &other.side_effects)
+            && same(&self.triggers, &other.triggers)
     }
 }
 
@@ -25016,8 +25019,9 @@ impl AutoTapTrial {
 ///
 /// Each payment is tried on a copy, because a plan alone can't tell: a source can cost mana
 /// itself (Dimir Signet), or an effect can change what lands make. Where a trial could miss a
-/// consequence of the other payment, nothing is saved: a delayed trigger (Don't Move, High Tide)
-/// or unspent mana that costs life (Yurlok of Scorch Thrash).
+/// consequence of the other payment, nothing is saved: a delayed trigger (Don't Move, High Tide),
+/// unspent mana that costs life (Yurlok of Scorch Thrash), or a cost that exiles cards from the
+/// graveyard after the mana is paid (Winter, Cursed Rider).
 fn needless_sacrifices(
     state: &GameState,
     player: PlayerId,
@@ -25038,7 +25042,20 @@ fn needless_sacrifices(
         any.then_some((*id, all))
     });
     let sacrificial: Vec<(ObjectId, bool)> = sacrificial.collect();
+    let mut exiles_from_graveyard = false;
+    if let Some(source) = source_id.and_then(|id| state.objects.get(&id)) {
+        for cost in source
+            .abilities
+            .iter()
+            .filter_map(|ability| ability.cost.as_ref())
+        {
+            for_each_joint_cost_leg(cost, &mut |leg| {
+                exiles_from_graveyard |= graveyard_exile_leg(leg).is_some()
+            });
+        }
+    }
     if sacrificial.is_empty()
+        || exiles_from_graveyard
         || !state.delayed_triggers.is_empty()
         || super::static_abilities::player_unspent_mana_loss_causes_life_loss(state, player)
         || super::mana_burn::applies(state)
@@ -30688,7 +30705,7 @@ mod tests {
     use crate::game::scenario::P0;
     use crate::types::ability::ContinuousModification;
 
-    /// A payment replaces another one only where it takes nothing that the other doesn't.
+    /// A payment replaces another one only where it takes fewer permanents and all else is the same.
     #[test]
     fn auto_tap_trial_compares_everything_a_payment_takes() {
         let untapped = |id| GameEvent::PermanentUntapped {
@@ -30704,15 +30721,17 @@ mod tests {
         };
         let paid = trial(&[1, 2], &[5], &[7]);
         assert!(trial(&[2], &[5], &[7]).takes_less_than(&paid));
-        assert!(trial(&[], &[], &[]).takes_less_than(&paid));
-        for (more, takes) in [
-            ("the same permanents", trial(&[1, 2], &[], &[])),
-            ("another permanent", trial(&[3], &[], &[])),
-            ("an event for another permanent", trial(&[2], &[6], &[])),
-            ("a second event", trial(&[2], &[5, 5], &[])),
-            ("another trigger", trial(&[2], &[], &[8])),
+        assert!(trial(&[], &[5], &[7]).takes_less_than(&paid));
+        for (difference, takes) in [
+            ("the same permanents", trial(&[1, 2], &[5], &[7])),
+            ("another permanent", trial(&[3], &[5], &[7])),
+            ("an event for another permanent", trial(&[2], &[6], &[7])),
+            ("a second event", trial(&[2], &[5, 5], &[7])),
+            ("no event", trial(&[2], &[], &[7])),
+            ("another trigger", trial(&[2], &[5], &[8])),
+            ("no trigger", trial(&[2], &[5], &[])),
         ] {
-            assert!(!takes.takes_less_than(&paid), "{more}");
+            assert!(!takes.takes_less_than(&paid), "{difference}");
         }
     }
 
