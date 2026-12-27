@@ -128,6 +128,18 @@ const ANCIENT_TOMB: Permanent = (
     "Land",
     "{T}: Add {C}{C}. This land deals 2 damage to you.",
 );
+const FURNACE_OF_RATH: Permanent = (
+    "Furnace of Rath",
+    "Enchantment",
+    "If a source would deal damage to a permanent or player, it deals double that damage to that permanent or player instead.",
+);
+
+const URZAS_ARMOR: Permanent = (
+    "Urza's Armor",
+    "Artifact",
+    "If a source would deal damage to you, prevent 1 of that damage.",
+);
+
 const CITY_OF_BRASS: Permanent = (
     "City of Brass",
     "Land",
@@ -396,6 +408,9 @@ fn auto_payment_leaves_the_last_life() {
     // Without the Tomb, the first Confluence takes the life that the second one would need.
     let on = [DIMIR_AQUEDUCT, SWAMP, confluence, confluence, tomb];
     check(1, 3, &on, &[confluence, confluence, tomb], 1);
+    // Furnace of Rath doubles the damage: the Tomb would take 4 life.
+    let on = [tomb, SWAMP, SWAMP, FURNACE_OF_RATH];
+    check(4, 2, &on, &[tomb, FURNACE_OF_RATH], 4);
 }
 
 /// The last life goes before a Treasure: at 1 life, Mana Confluence and City of Brass, whose
@@ -411,6 +426,10 @@ fn auto_payment_sacrifices_a_treasure_for_the_last_life() {
         let (untapped, _) = paid_at_low_life(2, &black, 0, &on);
         assert_eq!(untapped, ["Treasure"; 3]);
     }
+    // Urza's Armor prevents the damage of City of Brass, so the Treasure stays.
+    let on = [CITY_OF_BRASS, TREASURE, URZAS_ARMOR];
+    let (untapped, _) = paid_at_low_life(1, &black, 0, &on);
+    assert_eq!(untapped, ["Treasure", "Urza's Armor"]);
 }
 
 /// {2}{B} needs a sacrifice, so the player chooses the Treasures. Until then, nothing taps Mana

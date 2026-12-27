@@ -72,6 +72,7 @@ use super::ability_utils::{
     KeyedAnnouncingTargetReceipt, RebuiltDepartureTargetSelection, TargetAssignmentPolicy,
     TargetCostSignature,
 };
+use super::effects::deal_damage::{apply_damage_to_target, DamageContext};
 use super::effects::life::StagedLifeGainOutcome;
 use super::life_costs::{LifeGainCostRecipients, PayLifeCostResult};
 
@@ -22207,7 +22208,7 @@ fn continue_except_sacrificial_mana_payment(
         Some(object_id),
         None,
         &HashSet::new(),
-        true,
+        CastPaymentMode::AutoExceptSacrificialMana,
     ));
     auto_tap_non_sacrificial_mana_sources(
         state,
@@ -24896,7 +24897,7 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_and_resume(
             deprioritize_source,
             payment_context,
             &excluded_sources,
-            false,
+            CastPaymentMode::Auto,
         ));
         excluded_sources.extend(needless_sacrifices(
             state,
@@ -24941,8 +24942,8 @@ struct AutoTapTrial {
 impl AutoTapTrial {
     /// Pays `cost` without the `left_out` sources.
     ///
-    /// With `sacrifices_last`, it pays as `AutoExceptSacrificialMana` does: at first without
-    /// sacrifices, and then the player sacrifices for the rest.
+    /// With `AutoExceptSacrificialMana`, the first taps don't sacrifice, and then the player
+    /// sacrifices for the rest.
     fn new(
         state: &GameState,
         player: PlayerId,
@@ -24950,7 +24951,7 @@ impl AutoTapTrial {
         source_id: Option<ObjectId>,
         payment_context: Option<&PaymentContext<'_>>,
         left_out: &HashSet<ObjectId>,
-        sacrifices_last: bool,
+        mode: CastPaymentMode,
     ) -> Self {
         let spell_meta =
             source_id.and_then(|id| super::casting::build_spell_meta(state, player, id));
@@ -24975,7 +24976,7 @@ impl AutoTapTrial {
                 AutoTapRowPolicy::Choose,
             );
         };
-        if sacrifices_last {
+        if mode == CastPaymentMode::AutoExceptSacrificialMana {
             tap(Some(mana_sources::ManaSourcePenalty::Sacrifices));
         }
         tap(None);
@@ -24991,29 +24992,9 @@ impl AutoTapTrial {
         let pool = pool.map(|player| &player.mana_pool);
         let pays = pool
             .is_some_and(|pool| mana_payment::can_pay_for_spell(pool, cost, context, permissions));
+        let mana = pool.map_or(0, |pool| pool.total() as u32);
         let gone = state.battlefield.iter().copied();
         let gone = gone.filter(|id| !tapped.battlefield.contains(id)).collect();
-        let mut life_left = super::players::team_life_total(&tapped, player);
-        // CR 106.4: With Yurlok of Scorch Thrash, mana that stays in the pool costs life.
-        if super::static_abilities::player_unspent_mana_loss_causes_life_loss(state, player)
-            || super::mana_burn::applies(state)
-        {
-            let unspent = pool
-                .map_or(0, |pool| pool.total() as u32)
-                .saturating_sub(cost.mana_value());
-            life_left -= unspent as i32;
-        }
-        // The damage of a tapped City of Brass is a trigger that still has to resolve.
-        let now_tapped = tapped.objects.values().filter(|object| {
-            object.tapped
-                && state
-                    .objects
-                    .get(&object.id)
-                    .is_some_and(|before| !before.tapped)
-        });
-        let harm = now_tapped
-            .filter_map(|object| mana_sources::object_self_tap_harm_amount(state, object.id)?);
-        life_left -= harm.map(i32::from).sum::<i32>();
         let triggers = super::triggers::simulated_action_non_mana_trigger_sources(
             &mut tapped,
             state.deferred_triggers.len(),
@@ -25029,11 +25010,46 @@ impl AutoTapTrial {
                     | GameEvent::AbilityActivated { .. }
             )
         });
+        let side_effects = side_effects.map(std::mem::discriminant).collect();
+        // The damage of a tapped City of Brass is a trigger that still has to resolve.
+        let now_tapped = tapped.objects.values().filter(|object| {
+            object.tapped
+                && state
+                    .objects
+                    .get(&object.id)
+                    .is_some_and(|before| !before.tapped)
+        });
+        let harm = now_tapped.filter_map(|object| {
+            let amount = mana_sources::object_self_tap_harm_amount(state, object.id)??;
+            Some((
+                DamageContext::from_source(state, object.id)?,
+                u32::from(amount),
+            ))
+        });
+        for (source, amount) in harm.collect::<Vec<_>>() {
+            let target = TargetRef::Player(player);
+            // Damage that waits for a choice isn't counted.
+            let _ = apply_damage_to_target(
+                &mut tapped,
+                &source,
+                target,
+                amount,
+                false,
+                &mut Vec::new(),
+            );
+        }
+        let mut life_left = super::players::team_life_total(&tapped, player);
+        // CR 106.4: With Yurlok of Scorch Thrash, mana that stays in the pool costs life.
+        if super::static_abilities::player_unspent_mana_loss_causes_life_loss(state, player)
+            || super::mana_burn::applies(state)
+        {
+            life_left -= mana.saturating_sub(cost.mana_value()) as i32;
+        }
         Self {
             pays,
             gone,
             life_left,
-            side_effects: side_effects.map(std::mem::discriminant).collect(),
+            side_effects,
             triggers,
         }
     }
@@ -25062,7 +25078,7 @@ fn sources_that_take_the_last_life(
     source_id: Option<ObjectId>,
     payment_context: Option<&PaymentContext<'_>>,
     excluded_sources: &HashSet<ObjectId>,
-    sacrifices_last: bool,
+    mode: CastPaymentMode,
 ) -> HashSet<ObjectId> {
     let sources = state.battlefield.iter().filter_map(|id| {
         let object = state.objects.get(id)?;
@@ -25070,15 +25086,13 @@ fn sources_that_take_the_last_life(
         let life = abilities
             .filter(|ability| mana_abilities::is_mana_ability(ability))
             .map(|ability| mana_sources::object_mana_ability_penalty(state, *id, ability))
-            .map(|penalty| (penalty.expected_life_cost(), penalty.expected_life_cost()))
-            .reduce(|(least, most), (life, _)| (least.min(life), most.max(life)));
-        let (least, most) = life.filter(|(_, most)| *most > 0)?;
-        let usable = object.controller == player && !object.tapped;
+            .map(|penalty| penalty.expected_life_cost());
+        let (least, most) = (life.clone().min()?, life.max()?);
+        let usable = object.controller == player && !object.tapped && most > 0;
         usable.then_some((least == 0, std::cmp::Reverse(most), *id))
     });
     let mut sources: Vec<_> = sources.collect();
-    let most: u32 = sources.iter().map(|(_, life, _)| life.0).sum();
-    if i64::from(most) < i64::from(super::players::team_life_total(state, player)) {
+    if sources.is_empty() {
         return HashSet::new();
     }
     // Those that take most are left out first, and those that can also make mana without harm
@@ -25095,7 +25109,7 @@ fn sources_that_take_the_last_life(
             source_id,
             payment_context,
             &left_out,
-            sacrifices_last,
+            mode,
         );
         if paid.life_left > 0 {
             if paid.pays {
@@ -25151,7 +25165,7 @@ fn needless_sacrifices(
             source_id,
             payment_context,
             left_out,
-            false,
+            CastPaymentMode::Auto,
         );
         paid.pays.then_some(paid)
     };
