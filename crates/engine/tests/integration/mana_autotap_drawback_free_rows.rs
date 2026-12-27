@@ -1146,7 +1146,7 @@ fn nested_mana_component_falls_back_to_every_row() {
                 AbilityCost::Tap,
             ],
         },
-        true,
+        false,
     );
     assert_eq!(
         outcome.zone_of(ruins),

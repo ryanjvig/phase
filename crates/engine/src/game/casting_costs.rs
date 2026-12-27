@@ -24745,13 +24745,26 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_and_resume(
     resume: Option<&ManaAbilityResume>,
     parent: Option<&ManaAbilityCostParent>,
 ) {
+    let mut excluded_sources = excluded_sources.clone();
+    // Only a payment that is really made: previews ask whether it can be made, and
+    // the answer is the same.
+    if resume.is_some() && parent.is_none() && excluded_penalty.is_none() {
+        excluded_sources.extend(needless_sacrifices(
+            state,
+            player,
+            cost,
+            deprioritize_source,
+            payment_context,
+            &excluded_sources,
+        ));
+    }
     auto_tap_mana_sources_inner(
         state,
         player,
         cost,
         events,
         deprioritize_source,
-        excluded_sources,
+        &excluded_sources,
         excluded_penalty,
         payment_context,
         None,
@@ -24760,6 +24773,121 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_and_resume(
         parent,
         AutoTapRowPolicy::Choose,
     );
+}
+
+/// CR 601.2g + CR 701.21a: The permanents that auto-tap would sacrifice for `cost`
+/// although it can make the mana without them, at no more life. The source ranking
+/// reaches a Lotus Petal before a land whose one activation makes two colors.
+///
+/// Each payment is tried on a copy, because a plan alone can't tell: a source can
+/// cost mana itself (Dimir Signet), or an effect can change what lands make.
+fn needless_sacrifices(
+    state: &GameState,
+    player: PlayerId,
+    cost: &ManaCost,
+    source_id: Option<ObjectId>,
+    payment_context: Option<&PaymentContext<'_>>,
+    excluded_sources: &HashSet<ObjectId>,
+) -> HashSet<ObjectId> {
+    let mut needless = HashSet::new();
+    let may_sacrifice: HashSet<ObjectId> = state
+        .battlefield
+        .iter()
+        .filter(|id| {
+            let object = &state.objects[id];
+            object.controller == player
+                && object.abilities.iter().any(|ability| {
+                    mana_abilities::is_mana_ability(ability)
+                        && mana_sources::cost_includes_sacrifice(&ability.cost)
+                })
+        })
+        .copied()
+        .collect();
+    if may_sacrifice.is_empty() {
+        return needless;
+    }
+    // Phyrexian symbols count as mana here: life doesn't replace a sacrifice.
+    let mut mana_cost = cost.clone();
+    if let ManaCost::Cost { shards, .. } = &mut mana_cost {
+        for shard in shards {
+            *shard = mana_payment::phyrexian_mana_equivalent(*shard).unwrap_or(*shard);
+        }
+    }
+    let spell_meta = source_id.and_then(|id| super::casting::build_spell_meta(state, player, id));
+    let spell_context = spell_meta.as_ref().map(PaymentContext::Spell);
+    let context = payment_context.or(spell_context.as_ref());
+    // The permanents that are gone after the taps and the life that is left, if the
+    // mana pays the cost.
+    let pay_without = |needless: &HashSet<ObjectId>| {
+        let mut scratch = state.clone();
+        let mut events = Vec::new();
+        auto_tap_mana_sources_inner(
+            &mut scratch,
+            player,
+            cost,
+            &mut events,
+            source_id,
+            &excluded_sources.union(needless).copied().collect(),
+            None,
+            payment_context,
+            None,
+            None,
+            None,
+            None,
+            AutoTapRowPolicy::Choose,
+        );
+        if super::casting::mana_ability_cost_payment_is_paused(&scratch) {
+            return None;
+        }
+        super::triggers::resolve_tap_mana_triggers_inline(&mut scratch, &mut events, 0);
+        super::triggers::settle_echo_bonuses_for_preview(&mut scratch, &events);
+        let permissions = crate::types::mana::CostPermissionContext {
+            mana_spend_permission: super::casting::player_mana_spend_permission_for_payment(
+                &scratch, player, source_id, context,
+            ),
+            max_life: 0,
+            life_colors: crate::types::mana::LifePaymentColors::EMPTY,
+        };
+        let pool = &scratch.players.iter().find(|p| p.id == player)?.mana_pool;
+        let sacrificed: Vec<ObjectId> = state
+            .battlefield
+            .iter()
+            .filter(|id| !scratch.battlefield.contains(id))
+            .copied()
+            .collect();
+        mana_payment::can_pay_for_spell(pool, &mana_cost, context, permissions).then(|| {
+            (
+                sacrificed,
+                super::players::team_life_total(&scratch, player),
+            )
+        })
+    };
+    let Some((mut sacrificed, life)) = pay_without(&needless) else {
+        return needless;
+    };
+    // Where one Treasure is needed, the next one is too.
+    let mut needed_names = HashSet::new();
+    for id in sacrificed.clone() {
+        let name = &state.objects[&id].name;
+        if !may_sacrifice.contains(&id) || needed_names.contains(name) {
+            continue;
+        }
+        needless.insert(id);
+        match pay_without(&needless) {
+            Some((fewer, life_left))
+                if life_left >= life
+                    && fewer.len() < sacrificed.len()
+                    && fewer.iter().all(|other| sacrificed.contains(other)) =>
+            {
+                sacrificed = fewer;
+            }
+            _ => {
+                needless.remove(&id);
+                needed_names.insert(name.clone());
+            }
+        }
+    }
+    needless
 }
 
 pub(super) fn auto_tap_mana_sources_with_context_excluding(

@@ -1874,7 +1874,7 @@ pub(crate) fn cost_conclusively_payable_by_cheap_gate(cost: &Option<AbilityCost>
 /// CR 701.21: True when paying this ability's cost sacrifices a permanent
 /// (the source itself or another). Matches a bare `Sacrifice` cost and a
 /// `Sacrifice` nested inside a `Composite`, for any target filter.
-fn cost_includes_sacrifice(cost: &Option<AbilityCost>) -> bool {
+pub(crate) fn cost_includes_sacrifice(cost: &Option<AbilityCost>) -> bool {
     cost_has_component(cost, |c| matches!(c, AbilityCost::Sacrifice(_)))
 }
 

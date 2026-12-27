@@ -1,5 +1,7 @@
-use engine::game::scenario::{GameScenario, P0};
+use engine::game::scenario::{GameRunner, GameScenario, P0};
 use engine::types::events::GameEvent;
+use engine::types::game_state::GameState;
+use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType};
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
@@ -89,4 +91,144 @@ fn autotap_prefers_basic_lands_to_a_painland_when_both_cover_the_cost() {
     assert!(outcome.state().objects[&first_plains].tapped);
     assert!(outcome.state().objects[&second_plains].tapped);
     assert!(!outcome.state().objects[&adarkar_wastes].tapped);
+}
+
+/// (name, type, rules text) of a permanent.
+type Permanent = (&'static str, &'static str, &'static str);
+
+const DIMIR_AQUEDUCT: Permanent = (
+    "Dimir Aqueduct",
+    "Land",
+    "This land enters tapped.\nWhen this land enters, return a land you control to its owner's hand.\n{T}: Add {U}{B}.",
+);
+const LOTUS_PETAL: Permanent = (
+    "Lotus Petal",
+    "Artifact",
+    "{T}, Sacrifice this artifact: Add one mana of any color.",
+);
+const DIMIR_SIGNET: Permanent = ("Dimir Signet", "Artifact", "{1}, {T}: Add {U}{B}.");
+const WASTES: Permanent = ("Wastes", "Land", "{T}: Add {C}.");
+const SWAMP: Permanent = ("Swamp", "Land", "{T}: Add {B}.");
+const BLOOD_PET: Permanent = ("Blood Pet", "Creature", "Sacrifice this creature: Add {B}.");
+const MIND_STONE: Permanent = (
+    "Mind Stone",
+    "Artifact",
+    "{T}: Add {C}.\n{1}, {T}, Sacrifice this artifact: Draw a card.",
+);
+const GRIZZLY_BEARS: Permanent = ("Grizzly Bears", "Creature", "");
+
+/// P0's main phase with `permanents`, all untapped (Dimir Aqueduct enters tapped).
+fn board(
+    permanents: &[Permanent],
+    hand: impl FnOnce(&mut GameScenario) -> ObjectId,
+) -> (GameRunner, Vec<ObjectId>, ObjectId) {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let ids: Vec<_> = permanents
+        .iter()
+        .map(|(name, kind, text)| match *kind {
+            "Land" => scenario.add_land_from_oracle(P0, name, text).id(),
+            "Creature" => scenario.add_creature_from_oracle(P0, name, 2, 2, text).id(),
+            _ => scenario.add_artifact_from_oracle(P0, name, text).id(),
+        })
+        .collect();
+    scenario.add_card_to_library_top(P0, "Island");
+    let in_hand = hand(&mut scenario);
+    let mut runner = scenario.build();
+    for id in &ids {
+        runner.state_mut().objects.get_mut(id).unwrap().tapped = false;
+    }
+    (runner, ids, in_hand)
+}
+
+/// The names of those `ids` that are still on the battlefield.
+fn kept(state: &GameState, ids: &[ObjectId]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| state.battlefield.contains(id))
+        .map(|id| state.objects[id].name.clone())
+        .collect()
+}
+
+/// Cast "You gain 1 life." for `cost` by automatic payment. The permanents that stay.
+fn kept_by_auto_payment(shards: &[ManaCostShard], generic: u32, on: &[Permanent]) -> Vec<String> {
+    let (mut runner, ids, spell) = board(on, |scenario| {
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Auto-pay Witness", false, "You gain 1 life.")
+            .with_mana_cost(ManaCost::Cost {
+                shards: shards.to_vec(),
+                generic,
+            })
+            .id()
+    });
+    let outcome = runner.cast(spell).resolve();
+    outcome.assert_zone(&[spell], Zone::Graveyard);
+    outcome.assert_life_delta(P0, 1);
+    kept(outcome.state(), &ids)
+}
+
+/// CR 701.21a: Dimir Aqueduct alone pays {2}. Lotus Petal isn't given up beside it.
+#[test]
+fn auto_payment_taps_a_two_mana_land_before_it_sacrifices_lotus_petal() {
+    let kept = kept_by_auto_payment(&[], 2, &[DIMIR_AQUEDUCT, LOTUS_PETAL]);
+    assert_eq!(kept, ["Dimir Aqueduct", "Lotus Petal"]);
+}
+
+/// {3} needs one Lotus Petal beside Dimir Aqueduct, not two.
+#[test]
+fn auto_payment_sacrifices_only_as_many_permanents_as_it_needs() {
+    let kept = kept_by_auto_payment(&[], 3, &[DIMIR_AQUEDUCT, LOTUS_PETAL, LOTUS_PETAL]);
+    assert_eq!(kept, ["Dimir Aqueduct", "Lotus Petal"]);
+}
+
+/// Only Lotus Petal makes the green mana of {2}{G}, so it goes and Blood Pet stays.
+#[test]
+fn auto_payment_keeps_the_sacrifice_that_the_colors_do_not_need() {
+    let green = [ManaCostShard::Green];
+    let kept = kept_by_auto_payment(&green, 2, &[DIMIR_AQUEDUCT, BLOOD_PET, LOTUS_PETAL]);
+    assert_eq!(kept, ["Dimir Aqueduct", "Blood Pet"]);
+}
+
+/// Swamp pays Dimir Signet's own cost, and the Signet makes both mana of {2}.
+#[test]
+fn auto_payment_pays_for_a_signet_before_it_sacrifices_lotus_petal() {
+    let kept = kept_by_auto_payment(&[], 2, &[SWAMP, DIMIR_SIGNET, LOTUS_PETAL]);
+    assert_eq!(kept, ["Swamp", "Dimir Signet", "Lotus Petal"]);
+}
+
+/// Wastes and Dimir Signet make two mana together, because the Signet costs one itself.
+/// {3} still needs Lotus Petal.
+#[test]
+fn auto_payment_still_sacrifices_where_a_source_has_its_own_mana_cost() {
+    let kept = kept_by_auto_payment(&[], 3, &[WASTES, DIMIR_SIGNET, LOTUS_PETAL]);
+    assert_eq!(kept, ["Wastes", "Dimir Signet"]);
+}
+
+/// An ability's cost is paid in the same way: {1} of Mind Stone comes from the Aqueduct.
+#[test]
+fn auto_payment_for_an_ability_keeps_lotus_petal() {
+    let (mut runner, ids, _) = board(&[MIND_STONE, DIMIR_AQUEDUCT, LOTUS_PETAL], raise_the_alarm);
+    let outcome = runner.activate(ids[0], 1).resolve();
+    assert_eq!(
+        kept(outcome.state(), &ids),
+        ["Dimir Aqueduct", "Lotus Petal"]
+    );
+}
+
+/// A sacrifice that is itself a cost of the spell is still paid, and Swamp makes the mana.
+#[test]
+fn auto_payment_leaves_the_sacrifice_that_the_spell_costs() {
+    let (mut runner, ids, rites) = board(&[GRIZZLY_BEARS, SWAMP, LOTUS_PETAL], |scenario| {
+        let text =
+            "As an additional cost to cast this spell, sacrifice a creature.\nDraw two cards.";
+        scenario
+            .add_spell_to_hand_from_oracle(P0, "Village Rites", true, text)
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Black],
+                generic: 0,
+            })
+            .id()
+    });
+    let outcome = runner.cast(rites).sacrifice_with(&[ids[0]]).resolve();
+    outcome.assert_zone(&[rites], Zone::Graveyard);
+    assert_eq!(kept(outcome.state(), &ids), ["Swamp", "Lotus Petal"]);
 }
