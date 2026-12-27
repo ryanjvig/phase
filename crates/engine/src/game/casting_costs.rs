@@ -24875,8 +24875,9 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_and_resume(
     parent: Option<&ManaAbilityCostParent>,
 ) {
     let mut excluded_sources = excluded_sources.clone();
-    // Only the payment of a cast or an activation. What is offered asks whether a payment can
-    // be made, and the answer is the same.
+    // Only payments that are really made: a cast, an activation, a special action (morph), a tax
+    // on an attack. What is offered asks whether a payment can be made, and the answer is the
+    // same.
     if resume.is_some() && parent.is_none() && excluded_penalty.is_none() {
         excluded_sources.extend(needless_sacrifices(
             state,
@@ -24908,6 +24909,7 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_and_resume(
 struct AutoTapTrial {
     /// The permanents that leave the battlefield.
     gone: Vec<ObjectId>,
+    /// After the taps, and after unspent mana where that costs life.
     life_left: i32,
     /// What happened besides tapping for mana: a counter removed, a creature exerted.
     side_effects: Vec<std::mem::Discriminant<GameEvent>>,
@@ -24960,7 +24962,14 @@ impl AutoTapTrial {
         }
         let gone = state.battlefield.iter().copied();
         let gone = gone.filter(|id| !tapped.battlefield.contains(id)).collect();
-        let life_left = super::players::team_life_total(&tapped, player);
+        let mut life_left = super::players::team_life_total(&tapped, player);
+        // CR 106.4: With Yurlok of Scorch Thrash, mana that stays in the pool costs life.
+        if super::static_abilities::player_unspent_mana_loss_causes_life_loss(state, player)
+            || super::mana_burn::applies(state)
+        {
+            let unspent = (pool.total() as u32).saturating_sub(cost.mana_value());
+            life_left -= unspent as i32;
+        }
         let triggers = super::triggers::simulated_action_non_mana_trigger_sources(
             &mut tapped,
             state.deferred_triggers.len(),
@@ -25034,7 +25043,7 @@ fn needless_sacrifices(
         return HashSet::new();
     };
     let mut left_out = excluded_sources.clone();
-    // A second Petal, which this payment doesn't use, would only take the place of the first.
+    // A second Petal, which isn't sacrificed here, would only take the place of the first.
     let spare = sacrificial
         .iter()
         .filter(|(id, no_other)| *no_other && !paid.gone.contains(id));

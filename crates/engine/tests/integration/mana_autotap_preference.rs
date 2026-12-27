@@ -127,6 +127,11 @@ const MANABARBS: Permanent = (
     "Enchantment",
     "Whenever a player taps a land for mana, this enchantment deals 1 damage to that player.",
 );
+const YURLOK: Permanent = (
+    "Yurlok of Scorch Thrash",
+    "Creature",
+    "A player losing unspent mana causes that player to lose that much life.",
+);
 const MANA_FLARE: Permanent = (
     "Mana Flare",
     "Enchantment",
@@ -261,6 +266,15 @@ fn auto_payment_saves_lotus_petal_beside_mana_flare() {
 fn auto_payment_does_not_cause_a_trigger_to_save_lotus_petal() {
     let kept = kept_by_auto_payment(&[], 3, &[MANABARBS, SOL_RING, DIMIR_AQUEDUCT, LOTUS_PETAL]);
     assert_eq!(kept, ["Manabarbs", "Sol Ring", "Dimir Aqueduct"]);
+}
+
+/// Yurlok makes the player lose life for unspent mana, and Dimir Aqueduct would leave one.
+#[test]
+fn auto_payment_does_not_leave_mana_that_costs_life_to_save_lotus_petal() {
+    let on = [SWAMP, DIMIR_AQUEDUCT, LOTUS_PETAL];
+    assert_eq!(kept_by_auto_payment(&[], 2, &on), on.map(|(name, ..)| name));
+    let kept = kept_by_auto_payment(&[], 2, &[YURLOK, SWAMP, DIMIR_AQUEDUCT, LOTUS_PETAL]);
+    assert_eq!(kept, ["Yurlok of Scorch Thrash", "Swamp", "Dimir Aqueduct"]);
 }
 
 /// Peat Bog could take the place of Lotus Petal, but it has only two depletion counters.
