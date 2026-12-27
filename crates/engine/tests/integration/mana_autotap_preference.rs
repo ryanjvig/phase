@@ -1,4 +1,5 @@
 use engine::game::scenario::{GameRunner, GameScenario, P0};
+use engine::types::counter::CounterType;
 use engine::types::events::GameEvent;
 use engine::types::game_state::GameState;
 use engine::types::identifiers::ObjectId;
@@ -110,6 +111,27 @@ const DIMIR_SIGNET: Permanent = ("Dimir Signet", "Artifact", "{1}, {T}: Add {U}{
 const WASTES: Permanent = ("Wastes", "Land", "{T}: Add {C}.");
 const SWAMP: Permanent = ("Swamp", "Land", "{T}: Add {B}.");
 const BLOOD_PET: Permanent = ("Blood Pet", "Creature", "Sacrifice this creature: Add {B}.");
+const SOL_RING: Permanent = ("Sol Ring", "Artifact", "{T}: Add {C}{C}.");
+const PEAT_BOG: Permanent = (
+    "Peat Bog",
+    "Land",
+    "This land enters tapped with two depletion counters on it.\n{T}, Remove a depletion counter from this land: Add {B}{B}. If there are no depletion counters on this land, sacrifice it.",
+);
+const CRYSTAL_VEIN: Permanent = (
+    "Crystal Vein",
+    "Land",
+    "{T}: Add {C}.\n{T}, Sacrifice this land: Add {C}{C}.",
+);
+const MANABARBS: Permanent = (
+    "Manabarbs",
+    "Enchantment",
+    "Whenever a player taps a land for mana, this enchantment deals 1 damage to that player.",
+);
+const MANA_FLARE: Permanent = (
+    "Mana Flare",
+    "Enchantment",
+    "Whenever a player taps a land for mana, that player adds one mana of any type that land produced.",
+);
 const MIND_STONE: Permanent = (
     "Mind Stone",
     "Artifact",
@@ -129,9 +151,15 @@ fn board(
         .map(|(name, kind, text)| match *kind {
             "Land" => scenario.add_land_from_oracle(P0, name, text).id(),
             "Creature" => scenario.add_creature_from_oracle(P0, name, 2, 2, text).id(),
+            "Enchantment" => scenario.add_enchantment_from_oracle(P0, name, text).id(),
             _ => scenario.add_artifact_from_oracle(P0, name, text).id(),
         })
         .collect();
+    for (id, permanent) in ids.iter().zip(permanents) {
+        if *permanent == PEAT_BOG {
+            scenario.with_counter(*id, CounterType::Generic("depletion".to_owned()), 2);
+        }
+    }
     scenario.add_card_to_library_top(P0, "Island");
     let in_hand = hand(&mut scenario);
     let mut runner = scenario.build();
@@ -173,6 +201,22 @@ fn auto_payment_taps_a_two_mana_land_before_it_sacrifices_lotus_petal() {
     assert_eq!(kept, ["Dimir Aqueduct", "Lotus Petal"]);
 }
 
+/// A permanent that the payment wouldn't use doesn't take the place of the one it keeps.
+#[test]
+fn auto_payment_keeps_spare_permanents_too() {
+    for spare in [LOTUS_PETAL, BLOOD_PET] {
+        let on = [DIMIR_AQUEDUCT, LOTUS_PETAL, LOTUS_PETAL, spare];
+        assert_eq!(kept_by_auto_payment(&[], 2, &on), on.map(|(name, ..)| name));
+    }
+}
+
+/// Crystal Vein can also be sacrificed, but it makes {C} without that.
+#[test]
+fn auto_payment_uses_the_other_ability_of_a_land() {
+    let on = [DIMIR_AQUEDUCT, CRYSTAL_VEIN, LOTUS_PETAL];
+    assert_eq!(kept_by_auto_payment(&[], 3, &on), on.map(|(name, ..)| name));
+}
+
 /// {3} needs one Lotus Petal beside Dimir Aqueduct, not two.
 #[test]
 fn auto_payment_sacrifices_only_as_many_permanents_as_it_needs() {
@@ -201,6 +245,28 @@ fn auto_payment_pays_for_a_signet_before_it_sacrifices_lotus_petal() {
 fn auto_payment_still_sacrifices_where_a_source_has_its_own_mana_cost() {
     let kept = kept_by_auto_payment(&[], 3, &[WASTES, DIMIR_SIGNET, LOTUS_PETAL]);
     assert_eq!(kept, ["Wastes", "Dimir Signet"]);
+}
+
+/// Mana Flare's additional mana counts: Swamp makes {B}{B}, and Dimir Aqueduct the rest of {3}.
+#[test]
+fn auto_payment_counts_the_mana_of_triggers() {
+    let on = [MANA_FLARE, SWAMP, DIMIR_AQUEDUCT, LOTUS_PETAL];
+    assert_eq!(kept_by_auto_payment(&[], 3, &on), on.map(|(name, ..)| name));
+}
+
+/// Sol Ring and Lotus Petal pay {3}. Dimir Aqueduct could take the place of the Petal, but
+/// Manabarbs would deal 1 damage for it.
+#[test]
+fn auto_payment_does_not_cause_a_trigger_to_save_lotus_petal() {
+    let kept = kept_by_auto_payment(&[], 3, &[MANABARBS, SOL_RING, DIMIR_AQUEDUCT, LOTUS_PETAL]);
+    assert_eq!(kept, ["Manabarbs", "Sol Ring", "Dimir Aqueduct"]);
+}
+
+/// Peat Bog could take the place of Lotus Petal, but it has only two depletion counters.
+#[test]
+fn auto_payment_does_not_spend_a_counter_to_save_lotus_petal() {
+    let kept = kept_by_auto_payment(&[], 3, &[DIMIR_AQUEDUCT, PEAT_BOG, LOTUS_PETAL]);
+    assert_eq!(kept, ["Dimir Aqueduct", "Peat Bog"]);
 }
 
 /// An ability's cost is paid in the same way: {1} of Mind Stone comes from the Aqueduct.

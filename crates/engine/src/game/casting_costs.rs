@@ -24746,8 +24746,8 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_and_resume(
     parent: Option<&ManaAbilityCostParent>,
 ) {
     let mut excluded_sources = excluded_sources.clone();
-    // Only a payment that is really made: previews ask whether it can be made, and
-    // the answer is the same.
+    // Only the payment of a cast or an activation. What is offered asks whether a payment can
+    // be made, and the answer is the same.
     if resume.is_some() && parent.is_none() && excluded_penalty.is_none() {
         excluded_sources.extend(needless_sacrifices(
             state,
@@ -24775,59 +24775,40 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_and_resume(
     );
 }
 
-/// CR 601.2g + CR 701.21a: The permanents that auto-tap would sacrifice for `cost`
-/// although it can make the mana without them, at no more life. The source ranking
-/// reaches a Lotus Petal before a land whose one activation makes two colors.
-///
-/// Each payment is tried on a copy, because a plan alone can't tell: a source can
-/// cost mana itself (Dimir Signet), or an effect can change what lands make.
-fn needless_sacrifices(
-    state: &GameState,
-    player: PlayerId,
-    cost: &ManaCost,
-    source_id: Option<ObjectId>,
-    payment_context: Option<&PaymentContext<'_>>,
-    excluded_sources: &HashSet<ObjectId>,
-) -> HashSet<ObjectId> {
-    let mut needless = HashSet::new();
-    let may_sacrifice: HashSet<ObjectId> = state
-        .battlefield
-        .iter()
-        .filter(|id| {
-            let object = &state.objects[id];
-            object.controller == player
-                && object.abilities.iter().any(|ability| {
-                    mana_abilities::is_mana_ability(ability)
-                        && mana_sources::cost_includes_sacrifice(&ability.cost)
-                })
-        })
-        .copied()
-        .collect();
-    if may_sacrifice.is_empty() {
-        return needless;
-    }
-    // Phyrexian symbols count as mana here: life doesn't replace a sacrifice.
-    let mut mana_cost = cost.clone();
-    if let ManaCost::Cost { shards, .. } = &mut mana_cost {
-        for shard in shards {
-            *shard = mana_payment::phyrexian_mana_equivalent(*shard).unwrap_or(*shard);
-        }
-    }
-    let spell_meta = source_id.and_then(|id| super::casting::build_spell_meta(state, player, id));
-    let spell_context = spell_meta.as_ref().map(PaymentContext::Spell);
-    let context = payment_context.or(spell_context.as_ref());
-    // The permanents that are gone after the taps and the life that is left, if the
-    // mana pays the cost.
-    let pay_without = |needless: &HashSet<ObjectId>| {
-        let mut scratch = state.clone();
+/// An automatic payment tried on a copy: what it takes from the player beyond tapped permanents.
+struct AutoTapTrial {
+    /// The permanents that leave the battlefield.
+    gone: Vec<ObjectId>,
+    life_left: i32,
+    /// What happened besides tapping for mana: a counter removed, a creature exerted.
+    side_effects: Vec<std::mem::Discriminant<GameEvent>>,
+    /// The sources of the triggers that go on the stack (Manabarbs).
+    triggers: Vec<ObjectId>,
+}
+
+impl AutoTapTrial {
+    /// Pays `cost` without the `left_out` sources. `None` if the mana doesn't pay it.
+    fn new(
+        state: &GameState,
+        player: PlayerId,
+        cost: &ManaCost,
+        source_id: Option<ObjectId>,
+        payment_context: Option<&PaymentContext<'_>>,
+        left_out: &HashSet<ObjectId>,
+    ) -> Option<Self> {
+        let spell_meta =
+            source_id.and_then(|id| super::casting::build_spell_meta(state, player, id));
+        let spell_context = spell_meta.as_ref().map(PaymentContext::Spell);
+        let context = payment_context.or(spell_context.as_ref());
+        let mut tapped = state.clone();
         let mut events = Vec::new();
         auto_tap_mana_sources_inner(
-            &mut scratch,
+            &mut tapped,
             player,
             cost,
             &mut events,
             source_id,
-            &excluded_sources.union(needless).copied().collect(),
+            left_out,
             None,
             payment_context,
             None,
@@ -24836,58 +24817,125 @@ fn needless_sacrifices(
             None,
             AutoTapRowPolicy::Choose,
         );
-        if super::casting::mana_ability_cost_payment_is_paused(&scratch) {
-            return None;
-        }
-        super::triggers::resolve_tap_mana_triggers_inline(&mut scratch, &mut events, 0);
-        super::triggers::settle_echo_bonuses_for_preview(&mut scratch, &events);
+        super::triggers::settle_echo_bonuses_for_preview(&mut tapped, &events);
+        // Life doesn't replace a sacrifice, so none is set aside for Phyrexian symbols.
         let permissions = crate::types::mana::CostPermissionContext {
             mana_spend_permission: super::casting::player_mana_spend_permission_for_payment(
-                &scratch, player, source_id, context,
+                &tapped, player, source_id, context,
             ),
             max_life: 0,
             life_colors: crate::types::mana::LifePaymentColors::EMPTY,
         };
-        let pool = &scratch.players.iter().find(|p| p.id == player)?.mana_pool;
-        let sacrificed: Vec<ObjectId> = state
-            .battlefield
-            .iter()
-            .filter(|id| !scratch.battlefield.contains(id))
-            .copied()
-            .collect();
-        mana_payment::can_pay_for_spell(pool, &mana_cost, context, permissions).then(|| {
-            (
-                sacrificed,
-                super::players::team_life_total(&scratch, player),
+        let pool = &tapped.players.iter().find(|p| p.id == player)?.mana_pool;
+        if !mana_payment::can_pay_for_spell(pool, cost, context, permissions) {
+            return None;
+        }
+        let gone = state.battlefield.iter().copied();
+        let gone = gone.filter(|id| !tapped.battlefield.contains(id)).collect();
+        let life_left = super::players::team_life_total(&tapped, player);
+        let triggers = super::triggers::simulated_action_non_mana_trigger_sources(
+            &mut tapped,
+            state.deferred_triggers.len(),
+            &events,
+        );
+        let side_effects = events.iter().filter(|event| {
+            !matches!(
+                event,
+                GameEvent::PermanentTapped { .. }
+                    | GameEvent::TappedForMana { .. }
+                    | GameEvent::ManaAdded { .. }
+                    | GameEvent::ManaAbilityProduced { .. }
+                    | GameEvent::AbilityActivated { .. }
             )
+        });
+        Some(Self {
+            gone,
+            life_left,
+            side_effects: side_effects.map(std::mem::discriminant).collect(),
+            triggers,
         })
+    }
+
+    /// Whether this payment takes less than `other`, and nothing that `other` doesn't take.
+    fn takes_less_than(&self, other: &Self) -> bool {
+        fn part_of<T: PartialEq>(some: &[T], all: &[T]) -> bool {
+            let count = |list: &[T], one: &T| list.iter().filter(|item| *item == one).count();
+            some.iter().all(|one| count(some, one) <= count(all, one))
+        }
+        self.gone.len() < other.gone.len()
+            && self.life_left >= other.life_left
+            && part_of(&self.gone, &other.gone)
+            && part_of(&self.side_effects, &other.side_effects)
+            && part_of(&self.triggers, &other.triggers)
+    }
+}
+
+/// CR 601.2g + CR 701.21a: The sources that the payment of `cost` leaves out, so that it doesn't
+/// sacrifice permanents for mana that the others make. The source ranking reaches a Lotus Petal
+/// before a land whose one activation makes two colors. Empty if nothing can be saved.
+///
+/// Each payment is tried on a copy, because a plan alone can't tell: a source can cost mana
+/// itself (Dimir Signet), or an effect can change what lands make.
+fn needless_sacrifices(
+    state: &GameState,
+    player: PlayerId,
+    cost: &ManaCost,
+    source_id: Option<ObjectId>,
+    payment_context: Option<&PaymentContext<'_>>,
+    excluded_sources: &HashSet<ObjectId>,
+) -> HashSet<ObjectId> {
+    let sacrificial = state.battlefield.iter().filter_map(|id| {
+        let object = state.objects.get(id)?;
+        let mut costs = object
+            .abilities
+            .iter()
+            .filter(|ability| mana_abilities::is_mana_ability(ability))
+            .map(|ability| mana_sources::cost_includes_sacrifice(&ability.cost));
+        let first = costs.next().filter(|_| object.controller == player)?;
+        let (any, all) = costs.fold((first, first), |(any, all), one| (any || one, all && one));
+        any.then_some((*id, all))
+    });
+    let sacrificial: Vec<(ObjectId, bool)> = sacrificial.collect();
+    if sacrificial.is_empty() {
+        return HashSet::new();
+    }
+    let trial = |left_out: &HashSet<ObjectId>| {
+        AutoTapTrial::new(state, player, cost, source_id, payment_context, left_out)
     };
-    let Some((mut sacrificed, life)) = pay_without(&needless) else {
-        return needless;
+    let Some(mut paid) = trial(excluded_sources).filter(|paid| !paid.gone.is_empty()) else {
+        return HashSet::new();
     };
+    let mut left_out = excluded_sources.clone();
+    // A second Petal, which this payment doesn't use, would only take the place of the first.
+    let spare = sacrificial
+        .iter()
+        .filter(|(id, no_other)| *no_other && !paid.gone.contains(id));
+    left_out.extend(spare.map(|(id, _)| id));
+    let mut saved = false;
     // Where one Treasure is needed, the next one is too.
     let mut needed_names = HashSet::new();
-    for id in sacrificed.clone() {
+    for id in paid.gone.clone() {
         let name = &state.objects[&id].name;
-        if !may_sacrifice.contains(&id) || needed_names.contains(name) {
+        if needed_names.contains(name) {
             continue;
         }
-        needless.insert(id);
-        match pay_without(&needless) {
-            Some((fewer, life_left))
-                if life_left >= life
-                    && fewer.len() < sacrificed.len()
-                    && fewer.iter().all(|other| sacrificed.contains(other)) =>
-            {
-                sacrificed = fewer;
+        left_out.insert(id);
+        match trial(&left_out).filter(|other| other.takes_less_than(&paid)) {
+            Some(other) => {
+                paid = other;
+                saved = true;
             }
-            _ => {
-                needless.remove(&id);
-                needed_names.insert(name.clone());
+            None => {
+                left_out.remove(&id);
+                needed_names.insert(name);
             }
         }
     }
-    needless
+    if saved {
+        left_out
+    } else {
+        HashSet::new()
+    }
 }
 
 pub(super) fn auto_tap_mana_sources_with_context_excluding(
@@ -30487,6 +30535,38 @@ mod tests {
     use super::*;
     use crate::game::scenario::P0;
     use crate::types::ability::ContinuousModification;
+
+    /// A payment replaces another one only where it takes nothing that the other doesn't.
+    #[test]
+    fn auto_tap_trial_compares_everything_a_payment_takes() {
+        let untapped = GameEvent::PermanentUntapped {
+            object_id: ObjectId(1),
+        };
+        let trial = |gone: &[u64], life_left, side_effects: &[&GameEvent], triggers: &[u64]| {
+            let ids = |ids: &[u64]| ids.iter().copied().map(ObjectId).collect();
+            let side_effects = side_effects
+                .iter()
+                .map(|event| std::mem::discriminant(*event));
+            AutoTapTrial {
+                gone: ids(gone),
+                life_left,
+                side_effects: side_effects.collect(),
+                triggers: ids(triggers),
+            }
+        };
+        let paid = trial(&[1, 2], 5, &[&untapped], &[7]);
+        assert!(trial(&[2], 5, &[&untapped], &[7]).takes_less_than(&paid));
+        assert!(trial(&[], 6, &[], &[]).takes_less_than(&paid));
+        for (more, takes) in [
+            ("the same permanents", trial(&[1, 2], 5, &[], &[])),
+            ("another permanent", trial(&[3], 5, &[], &[])),
+            ("life", trial(&[2], 4, &[], &[])),
+            ("a second event", trial(&[2], 5, &[&untapped; 2], &[])),
+            ("another trigger", trial(&[2], 5, &[], &[8])),
+        ] {
+            assert!(!takes.takes_less_than(&paid), "{more}");
+        }
+    }
 
     #[test]
     fn kicker_damage_payment_authorities() {

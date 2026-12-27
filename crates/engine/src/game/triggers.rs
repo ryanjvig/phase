@@ -11943,6 +11943,22 @@ pub(crate) fn simulated_action_would_queue_non_mana_trigger(
         || events_would_queue_non_mana_trigger(probe, events)
 }
 
+/// The sources of the triggers that [`simulated_action_would_queue_non_mana_trigger`] looks for,
+/// one entry for each trigger.
+pub(crate) fn simulated_action_non_mana_trigger_sources(
+    probe: &mut GameState,
+    deferred_before: usize,
+    events: &[GameEvent],
+) -> Vec<ObjectId> {
+    let collected = collect_pending_triggers(probe, events);
+    let deferred = probe.deferred_triggers.iter().skip(deferred_before);
+    deferred
+        .chain(&collected)
+        .filter(|context| context_is_non_mana_trigger(context))
+        .map(|context| context.pending.source_id)
+        .collect()
+}
+
 fn context_is_non_mana_trigger(context: &PendingTriggerContext) -> bool {
     !super::mana_abilities::is_triggered_mana_ability(
         &context.pending.ability,
