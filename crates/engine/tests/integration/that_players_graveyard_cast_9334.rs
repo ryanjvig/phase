@@ -1003,7 +1003,7 @@ impl Bilbo {
 
 /// Issue #8139: Bilbo's spell is cast for its mana cost, so the trigger offered
 /// nothing. It is chosen and cast as the trigger resolves, in combat, and costs
-/// {1} less. The rider names instants and sorceries.
+/// {1} less. An artifact that resolves stays on the battlefield.
 #[test]
 fn bilbo_casts_the_chosen_graveyard_spell_for_its_mana_cost() {
     let mut b = bilbo_board(3);
@@ -1035,8 +1035,35 @@ fn bilbo_does_not_ask_with_only_a_creature_in_the_graveyard() {
         engine::game::zones::move_to_zone(b.runner.state_mut(), card, Zone::Exile, &mut Vec::new());
     }
     b.attack();
+    assert_eq!(b.runner.state().stack.len(), 1, "the trigger");
     // Panics at a prompt.
     drain(&mut b.runner);
     assert_eq!(b.zone(b.creature), Zone::Graveyard);
     assert_eq!(b.zone(b.theirs), Zone::Graveyard);
+}
+
+/// A spell that can't be paid is offered, and the cast can be canceled. The card stays where it is,
+/// without a permission to cast it later.
+#[test]
+fn bilbos_unpaid_cast_can_be_canceled() {
+    let mut b = bilbo_board(0);
+    b.attack_and_accept();
+    let sorcery = b.sorcery;
+    b.runner
+        .act(GameAction::SelectCards {
+            cards: vec![sorcery],
+        })
+        .expect("SelectCards accepted");
+    assert!(matches!(
+        b.runner.state().waiting_for,
+        WaitingFor::ManaPayment { .. }
+    ));
+    b.runner
+        .act(GameAction::CancelCast)
+        .expect("the cast is canceled");
+    drain(&mut b.runner);
+    assert_eq!(b.zone(sorcery), Zone::Graveyard);
+    let state = b.runner.state();
+    assert!(state.stack.is_empty());
+    assert!(state.objects[&sorcery].casting_permissions.is_empty());
 }

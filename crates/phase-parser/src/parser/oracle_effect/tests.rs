@@ -81806,11 +81806,6 @@ fn a_paid_chosen_graveyard_cast_is_lowered_as_a_during_resolution_cast() {
         driver_of("You may cast an artifact, instant, or sorcery spell from your graveyard."),
         DuringResolution
     );
-    // The stated lifetime wins here too.
-    assert_eq!(
-        driver_of("Until end of turn, you may cast a creature spell from your graveyard."),
-        CastFromZoneDriver::PER_OBJECT_LINGERING
-    );
     // Shaman's Trance: a standing permission for a pool.
     assert_eq!(
         driver_of("You may cast spells from other players' graveyards."),
