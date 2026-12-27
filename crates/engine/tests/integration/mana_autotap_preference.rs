@@ -374,51 +374,28 @@ fn paid_at_low_life(
 /// CR 704.5a: Automatic payment leaves out the sources that would take the last life.
 #[test]
 fn auto_payment_leaves_the_last_life() {
-    const TOMB: Permanent = ANCIENT_TOMB;
-    const CONFLUENCE: Permanent = MANA_CONFLUENCE;
-    let boards: [(i32, u32, &[Permanent], &[&str], i32); 7] = [
-        // The two Swamps pay as well. At 3 life, the Tomb is tapped as before.
-        (2, 2, &[TOMB, SWAMP, SWAMP], &["Ancient Tomb"], 2),
-        (3, 2, &[TOMB, SWAMP, SWAMP], &["Swamp", "Swamp"], 1),
-        // One of the Tombs is needed.
-        (4, 3, &[TOMB, TOMB, SWAMP], &["Ancient Tomb"], 2),
-        // The source that takes most is left out, unless the others don't pay without it.
-        (
-            3,
-            3,
-            &[TOMB, CONFLUENCE, DIMIR_AQUEDUCT],
-            &["Ancient Tomb"],
-            2,
-        ),
-        (
-            3,
-            4,
-            &[TOMB, CONFLUENCE, DIMIR_AQUEDUCT],
-            &["Mana Confluence"],
-            1,
-        ),
-        // Shivan Reef makes {C} without harm.
-        (
-            1,
-            2,
-            &[LLANOWAR_ELVES, SHIVAN_REEF, CONFLUENCE],
-            &["Mana Confluence"],
-            1,
-        ),
-        // Without the Tomb, the first Confluence takes the life that the second one would need.
-        (
-            1,
-            3,
-            &[DIMIR_AQUEDUCT, SWAMP, CONFLUENCE, CONFLUENCE, TOMB],
-            &["Mana Confluence", "Mana Confluence", "Ancient Tomb"],
-            1,
-        ),
-    ];
-    for (life, generic, on, untapped, left) in boards {
+    let (tomb, confluence) = (ANCIENT_TOMB, MANA_CONFLUENCE);
+    let check = |life, generic, on: &[Permanent], untapped: &[Permanent], left| {
         let (names, life_left) = paid_at_low_life(life, &[], generic, on);
+        let untapped: Vec<_> = untapped.iter().map(|(name, ..)| *name).collect();
         assert_eq!(names, untapped, "{{{generic}}} at {life} life");
-        assert_eq!(life_left, left);
-    }
+        assert_eq!(life_left, left, "{{{generic}}} at {life} life");
+    };
+    // The two Swamps pay as well. At 3 life, the Tomb is tapped as before.
+    check(2, 2, &[tomb, SWAMP, SWAMP], &[tomb], 2);
+    check(3, 2, &[tomb, SWAMP, SWAMP], &[SWAMP, SWAMP], 1);
+    // One of the Tombs is needed.
+    check(4, 3, &[tomb, tomb, SWAMP], &[tomb], 2);
+    // The source that takes most is left out, unless the others don't pay without it.
+    let on = [tomb, confluence, DIMIR_AQUEDUCT];
+    check(3, 3, &on, &[tomb], 2);
+    check(3, 4, &on, &[confluence], 1);
+    // Shivan Reef makes {C} without harm.
+    let on = [LLANOWAR_ELVES, SHIVAN_REEF, confluence];
+    check(1, 2, &on, &[confluence], 1);
+    // Without the Tomb, the first Confluence takes the life that the second one would need.
+    let on = [DIMIR_AQUEDUCT, SWAMP, confluence, confluence, tomb];
+    check(1, 3, &on, &[confluence, confluence, tomb], 1);
 }
 
 /// The last life goes before a Treasure: at 1 life, Mana Confluence and City of Brass, whose
