@@ -8940,13 +8940,13 @@ fn a_spend_and_a_seat_threshold_offer_whichever_binds_first() {
 
 /// CR 118.3 + CR 119.4 + CR 732.2a: a period paying its controller's life is counted by the
 /// repetitions it can pay for. Mana Confluence ("{T}, Pay 1 life: Add one mana of any color.")
-/// pays the fifth mana of Bear Umbra's four Mountains, also with three Treasures beside it, and
-/// with Energy Field ("Prevent all damage that would be dealt to you by sources you don't
-/// control.") under P1, where nothing moves but P0's life; Hall of the Bandit Lord ("{T}, Pay 3
-/// life: Add {C}.") from 17 life pays only while 3 life is left; Treasonous Ogre's "Pay 3 life:
-/// Add {R}." is made by hand inside one step; Underworld Coinsmith's "{W}{B}, Pay 1 life: Each
-/// opponent loses 1 life." spends its lands and life. Where the last payment leaves P0 at 0 the
-/// count includes it and suggests one fewer.
+/// pays the fifth mana of Bear Umbra's four Mountains, also with Energy Field ("Prevent all
+/// damage that would be dealt to you by sources you don't control.") under P1, where nothing
+/// moves but P0's life; three Treasures beside it pay at 1 life, so they add three repetitions;
+/// Hall of the Bandit Lord ("{T}, Pay 3 life: Add {C}.") from 17 life pays only while 3 life is
+/// left; Treasonous Ogre's "Pay 3 life: Add {R}." is made by hand inside one step; Underworld
+/// Coinsmith's "{W}{B}, Pay 1 life: Each opponent loses 1 life." spends its lands and life. Where
+/// the last payment leaves P0 at 0 the count includes it and suggests one fewer.
 #[test]
 fn a_period_paying_its_controllers_life_is_offered_at_its_hand_count() {
     let confluence = AssaultBoard {
@@ -8978,7 +8978,7 @@ fn a_period_paying_its_controllers_life_is_offered_at_its_hand_count() {
             },
             &[],
             (0, 0),
-            (18, 17),
+            (21, 20),
             HandStop::GameEnds,
         ),
         (
