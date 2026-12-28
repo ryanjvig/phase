@@ -25106,6 +25106,7 @@ fn sources_that_take_the_last_life(
             .filter(|ability| mana_abilities::is_mana_ability(ability))
             .map(|ability| mana_sources::object_mana_ability_penalty(state, *id, ability))
             .map(|penalty| penalty.expected_life_cost());
+        #[expect(clippy::disallowed_methods, reason = "order of the mana sources")]
         let (least, most) = (life.clone().min()?, life.max()?);
         let usable = object.controller == player && !object.tapped && most > 0;
         usable.then_some((least == 0, std::cmp::Reverse(most), *id))
