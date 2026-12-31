@@ -26967,8 +26967,8 @@ pub(super) fn auto_tap_mana_sources_with_context_excluding_and_resume(
 ) {
     let mut excluded_sources = excluded_sources.clone();
     // Only payments that are really made: a cast, an activation, a special action (morph), a tax
-    // on an attack. What is offered asks whether a payment can be made, and the answer is the
-    // same.
+    // on an attack. What is offered asks whether a payment can be made, and a source that is
+    // left out here doesn't take one away.
     if resume.is_some() && parent.is_none() && withheld_rows.is_none() {
         // Life comes first: a sacrifice can be needed to keep the last of it.
         excluded_sources.extend(sources_that_take_the_last_life(
