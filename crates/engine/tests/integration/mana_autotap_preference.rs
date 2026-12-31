@@ -4,7 +4,7 @@ use engine::game::scenario::{GameRunner, GameScenario, P0};
 use engine::types::actions::GameAction;
 use engine::types::counter::CounterType;
 use engine::types::events::GameEvent;
-use engine::types::game_state::{CastPaymentMode, GameState};
+use engine::types::game_state::{CastPaymentMode, GameState, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaColor, ManaCost, ManaCostShard, ManaType};
 use engine::types::phase::Phase;
@@ -437,6 +437,41 @@ fn auto_payment_saves_nothing_beside_a_delayed_trigger() {
     runner.cast(dont_move).resolve();
     let outcome = runner.cast(second.unwrap()).resolve();
     assert_eq!(kept(outcome.state(), &ids[..2]), ["Gyre Engineer"]);
+}
+
+/// CR 601.2h: Escape exiles the other cards after the mana is made, and the sacrificed Lotus Petal
+/// is one of them. So the payment is the one without a saved permanent.
+#[test]
+fn auto_payment_sacrifices_lotus_petal_where_it_counts_for_escape() {
+    let on = [DIMIR_AQUEDUCT, DIMIR_AQUEDUCT, LOTUS_PETAL];
+    let (mut runner, ids, robber) = board(&on, |scenario| {
+        for _ in 0..5 {
+            scenario.add_creature_to_graveyard(P0, "Grizzly Bears", 2, 2);
+        }
+        scenario
+            .add_creature_to_graveyard(P0, "Skyway Robber", 3, 3)
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Blue],
+                generic: 3,
+            })
+            .from_oracle_text(
+                "Flying\nEscape—{3}{U}, Exile five other cards from your graveyard. (You may cast this card from your graveyard for its escape cost.)",
+            )
+            .id()
+    });
+    let card_id = runner.state().objects[&robber].card_id;
+    runner
+        .act(GameAction::CastSpell {
+            object_id: robber,
+            card_id,
+            targets: vec![],
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("cast with escape");
+    let WaitingFor::PayCost { choices, .. } = &runner.state().waiting_for else {
+        panic!("got {:?}", runner.state().waiting_for);
+    };
+    assert!(choices.contains(&ids[2]), "Lotus Petal can be exiled");
 }
 
 /// An ability's cost is paid in the same way: {1} of Mind Stone comes from the Aqueduct.

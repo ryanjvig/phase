@@ -27123,17 +27123,27 @@ fn needless_sacrifices(
         any.then_some((*id, all))
     });
     let sacrificial: Vec<(ObjectId, bool)> = sacrificial.collect();
+    // CR 601.2h: Costs that exile cards from the graveyard are paid after the mana (escape), and a
+    // sacrificed permanent can count for them.
+    let abilities = source_id.and_then(|id| state.objects.get(&id));
+    let abilities = abilities.into_iter().flat_map(|it| it.abilities.iter());
+    let spell = state.pending_cast.as_deref();
+    let spell = spell.filter(|pending| Some(pending.object_id) == source_id);
+    let waiting = spell.into_iter().flat_map(|it| &it.unpaid_spell_costs);
     let mut exiles_from_graveyard = false;
-    if let Some(source) = source_id.and_then(|id| state.objects.get(&id)) {
-        for cost in source
-            .abilities
-            .iter()
-            .filter_map(|ability| ability.cost.as_ref())
-        {
-            for_each_joint_cost_leg(cost, &mut |leg| {
-                exiles_from_graveyard |= graveyard_exile_leg(leg).is_some()
-            });
-        }
+    for cost in abilities
+        .filter_map(|ability| ability.cost.as_ref())
+        .chain(waiting.map(|leg| &leg.cost))
+    {
+        for_each_joint_cost_leg(cost, &mut |leg| {
+            exiles_from_graveyard |= graveyard_exile_leg(leg).is_some()
+                || matches!(
+                    leg,
+                    AbilityCost::CollectEvidence { .. }
+                        | AbilityCost::ExileWithAggregate { .. }
+                        | AbilityCost::ExileMaterials { .. }
+                )
+        });
     }
     if sacrificial.is_empty()
         || exiles_from_graveyard
