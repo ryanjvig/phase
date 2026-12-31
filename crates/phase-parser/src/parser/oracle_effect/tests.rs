@@ -82805,11 +82805,33 @@ fn a_paid_chosen_graveyard_cast_is_lowered_as_a_during_resolution_cast() {
         driver_of("You may cast an artifact, instant, or sorcery spell from your graveyard."),
         DuringResolution
     );
-    // Shaman's Trance: a standing permission for a pool.
-    assert_eq!(
-        driver_of("You may cast spells from other players' graveyards."),
-        CastFromZoneDriver::PER_OBJECT_LINGERING
+    // Chainer, Nightmare Adept: one spell, with a stated lifetime. The player gets a permission.
+    let chain = parse_effect_chain(
+        "You may cast a creature spell from your graveyard this turn.",
+        AbilityKind::Spell,
     );
+    assert!(
+        matches!(&*chain.effect, Effect::GenericEffect { .. }),
+        "got: {chain:?}"
+    );
+    // Shaman's Trance: a standing permission for a pool. The land clause comes first.
+    let chain = parse_effect_chain(
+        "You may play lands and cast spells from other players' graveyards this turn as though \
+         those cards were in your graveyard.",
+        AbilityKind::Spell,
+    );
+    let mut clause = Some(&chain);
+    let mut drivers = vec![];
+    while let Some(ability) = clause {
+        if let Effect::CastFromZone { driver, .. } = &*ability.effect {
+            drivers.push(*driver);
+        }
+        clause = ability.sub_ability.as_deref();
+    }
+    assert!(!drivers.is_empty(), "got: {chain:?}");
+    assert!(drivers
+        .iter()
+        .all(|driver| *driver == CastFromZoneDriver::PER_OBJECT_LINGERING));
 }
 
 /// CR 601.2b + CR 118.8 (issue #8775): "by paying {R}{R} in addition to its

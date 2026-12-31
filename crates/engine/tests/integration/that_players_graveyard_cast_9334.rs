@@ -15,7 +15,9 @@
 //! not offered (CR 608.2d), and an "If you do" instruction follows the cast.
 
 use engine::game::combat::AttackTarget;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
+use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -26,6 +28,8 @@ use engine::types::identifiers::{CardId, ObjectId};
 use engine::types::mana::{ManaColor, ManaCost, ManaCostShard};
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
+
+use crate::support::shared_card_db;
 
 const SQUALL: &str = "Target opponent mills nine cards, then you may cast an instant or sorcery \
 spell from that player's graveyard without paying its mana cost. If that spell would be put \
@@ -1042,8 +1046,8 @@ fn bilbo_does_not_ask_with_only_a_creature_in_the_graveyard() {
     assert_eq!(b.zone(b.theirs), Zone::Graveyard);
 }
 
-/// A spell that can't be paid is offered, and the cast can be canceled. The card stays where it is,
-/// without a permission to cast it later.
+/// A spell is offered without enough mana for it, and the cast can be canceled. The card stays
+/// where it is, without a permission to cast it later.
 #[test]
 fn bilbos_unpaid_cast_can_be_canceled() {
     let mut b = bilbo_board(0);
@@ -1066,4 +1070,75 @@ fn bilbos_unpaid_cast_can_be_canceled() {
     let state = b.runner.state();
     assert!(state.stack.is_empty());
     assert!(state.objects[&sorcery].casting_permissions.is_empty());
+}
+
+/// The board of [`bilbo_board`] with the "you may" answered with no: nothing is
+/// offered, cast or paid.
+#[test]
+fn bilbo_casts_nothing_when_his_controller_declines() {
+    let mut b = bilbo_board(3);
+    b.attack();
+    while matches!(b.runner.state().waiting_for, WaitingFor::Priority { .. }) {
+        b.runner
+            .act(GameAction::PassPriority)
+            .expect("PassPriority accepted");
+    }
+    assert!(matches!(
+        b.runner.state().waiting_for,
+        WaitingFor::OptionalEffectChoice { .. }
+    ));
+    b.runner
+        .act(GameAction::DecideOptionalEffect { accept: false })
+        .expect("decline the cast");
+    // Panics at a prompt.
+    drain(&mut b.runner);
+    assert_eq!(b.zone(b.artifact), Zone::Graveyard);
+    assert_eq!(b.zone(b.sorcery), Zone::Graveyard);
+    assert_eq!(b.untapped_lands(), 3);
+}
+
+/// The printed Bilbo from the card data. Both graveyards hold a Lightning Bolt:
+/// only the own one is offered. It is paid with {R}, deals 3 damage to the
+/// chosen target and is exiled.
+#[test]
+fn bilbo_from_the_card_data_casts_his_controllers_lightning_bolt() {
+    let db = shared_card_db().expect("the committed integration card fixture is required");
+    let mut scenario = GameScenario::new_n_player(2, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    let mountain = scenario.add_basic_land(P0, ManaColor::Red);
+    let bilbo = scenario.add_real_card(P0, "Bilbo, Thief in the Night", Zone::Battlefield, db);
+    let mine = scenario.add_real_card(P0, "Lightning Bolt", Zone::Graveyard, db);
+    let theirs = scenario.add_real_card(P1, "Lightning Bolt", Zone::Graveyard, db);
+    let blocker = scenario.add_creature(P1, "Four Toughness", 0, 4).id();
+    let mut runner = scenario.build();
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[(bilbo, AttackTarget::Player(P1))])
+        .expect("DeclareAttackers accepted");
+
+    assert_eq!(reach_pick(&mut runner, None), Some(vec![mine]));
+    runner
+        .act(GameAction::SelectCards { cards: vec![mine] })
+        .expect("SelectCards accepted");
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::TargetSelection { .. }
+    ));
+    runner
+        .act(GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(blocker)),
+        })
+        .expect("ChooseTarget accepted");
+    if matches!(runner.state().waiting_for, WaitingFor::ManaPayment { .. }) {
+        runner
+            .act(GameAction::PassPriority)
+            .expect("the Mountain pays");
+    }
+    assert_eq!(runner.state().objects[&mine].zone, Zone::Stack);
+    assert!(runner.state().objects[&mountain].tapped);
+    drain(&mut runner);
+    let state = runner.state();
+    assert_eq!(state.objects[&blocker].damage_marked(Reader::Outside), 3);
+    assert_eq!(state.objects[&mine].zone, Zone::Exile);
+    assert_eq!(state.objects[&theirs].zone, Zone::Graveyard);
 }
