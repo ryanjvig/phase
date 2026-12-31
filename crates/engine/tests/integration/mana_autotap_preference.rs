@@ -561,6 +561,40 @@ fn auto_payment_leaves_the_last_life() {
     check(4, 2, &on, &[tomb, FURNACE_OF_RATH], 4);
 }
 
+/// CR 601.2g-h: Fumarole's 3 life are paid after the mana, so at 5 life the 2 damage of Ancient
+/// Tomb would take the last life. At 6 life, the Tomb is tapped as before.
+#[test]
+fn auto_payment_leaves_the_life_that_the_spell_costs() {
+    let text = "As an additional cost to cast this spell, pay 3 life.\nDestroy target creature and target land.";
+    let mountain = ("Mountain", "Land", "{T}: Add {R}.");
+    let on = [
+        ANCIENT_TOMB,
+        SWAMP,
+        SWAMP,
+        SWAMP,
+        SWAMP,
+        mountain,
+        GRIZZLY_BEARS,
+    ];
+    for (life, tomb_is_tapped, left) in [(5, false, 2), (6, true, 1)] {
+        let (mut runner, ids, fumarole) = board(&on, |scenario| {
+            scenario.with_life(P0, life);
+            scenario
+                .add_spell_to_hand_from_oracle(P0, "Fumarole", false, text)
+                .with_mana_cost(ManaCost::Cost {
+                    shards: vec![ManaCostShard::Black, ManaCostShard::Red],
+                    generic: 3,
+                })
+                .id()
+        });
+        let cast = runner.cast(fumarole).target_objects(&[ids[6], ids[1]]);
+        let outcome = cast.commit();
+        let state = outcome.state();
+        assert_eq!(state.objects[&ids[0]].tapped, tomb_is_tapped);
+        assert_eq!(state.players[0].life, left);
+    }
+}
+
 /// The last life goes before a Treasure: at 1 life, Mana Confluence and City of Brass, whose
 /// damage is a trigger, stay untapped. At 2 life, the Treasures do.
 #[test]
