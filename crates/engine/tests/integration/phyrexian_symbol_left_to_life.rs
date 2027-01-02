@@ -8,6 +8,7 @@
 //! colorless mana and 2 life pay for it.
 
 use engine::ai_support::{legal_actions, legal_actions_full};
+use engine::game::game_object::GameObject;
 use engine::game::object_reads::Reader;
 use engine::game::perf_counters::{cast_undo_record_snapshot, snapshot};
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
@@ -1186,6 +1187,236 @@ fn where_the_search_for_mana_ends_early_mana_is_not_an_answer() {
         let answer = GameAction::SubmitPhyrexianChoices { choices };
         assert!(!legal_actions(runner.state()).contains(&answer));
         assert!(runner.act(answer).is_err());
+    }
+}
+
+/// P0's Trinisphere and untapped `sources`, `spell` in hand, and `cards` in each of `zones`, in this
+/// order. A card "Creature 1", "Land 1" or "Spell 1" has only this name, and a land like that makes
+/// {G}. Lands among the `cards` are tapped.
+fn board_with_many(
+    sources: &[&str],
+    zones: &[Zone],
+    cards: &[String],
+    spell: &str,
+    life: i32,
+) -> Board {
+    let db = shared_card_db().expect("the card fixture is committed");
+    let mut tapped = Vec::new();
+    let mut board = board_with(&[&["Trinisphere"], sources].concat(), |scenario| {
+        scenario.with_life(P0, life);
+        scenario.add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db);
+        for (zone, name) in zones
+            .iter()
+            .flat_map(|zone| cards.iter().map(move |name| (zone, name)))
+        {
+            match (name.split(' ').next(), zone) {
+                (Some("Creature"), _) => _ = scenario.add_creature(P0, name, 1, 1),
+                (Some("Land"), _) => {
+                    let land = scenario.add_land_from_oracle(P0, name, "{T}: Add {G}.");
+                    tapped.push(land.id());
+                }
+                (Some("Spell"), Zone::Hand) => _ = scenario.add_spell_to_hand(P0, name, true),
+                (Some("Spell"), _) => _ = scenario.add_spell_to_graveyard(P0, name, true),
+                (_, Zone::Battlefield) => tapped.push(scenario.add_real_card(P0, name, *zone, db)),
+                _ => _ = scenario.add_real_card(P0, name, *zone, db),
+            }
+        }
+        scenario.add_real_card(P0, spell, Zone::Hand, db)
+    });
+    for (id, object) in board.runner.state_mut().objects.iter_mut() {
+        object.tapped = tapped.contains(id);
+    }
+    board
+}
+
+fn different_cards(kind: &str, count: usize) -> Vec<String> {
+    (1..=count).map(|at| format!("{kind} {at}")).collect()
+}
+
+#[test]
+fn many_cards_to_exile_for_mana_do_not_hide_a_payment_without_life() {
+    // Molt Tender: "{T}, Exile a card from your graveyard: Add one mana of any color." It makes {B},
+    // the Swamp too, and the Forest pays {1}.
+    let sources = ["Swamp", "Forest", "Molt Tender"];
+    let basics = ["Plains", "Island", "Swamp", "Mountain", "Forest"];
+    let basics: Vec<_> = basics
+        .map(String::from)
+        .into_iter()
+        .cycle()
+        .take(90)
+        .collect();
+    for cards in [basics, different_cards("Spell", 90)] {
+        let mut dismember = board_with_many(&sources, &[Zone::Graveyard], &cards, "Dismember", 2);
+        // The last life pays for one of the symbols at most.
+        dismember.cast_to_prompt(&[ManaOrLife, ManaOnly]);
+        let offers_answer = |board: &Board, choices: [ShardChoice; 2]| {
+            let choices = choices.to_vec();
+            legal_actions(board.runner.state())
+                .contains(&GameAction::SubmitPhyrexianChoices { choices })
+        };
+        assert!(offers_answer(&dismember, [PayLife, PayMana]));
+        assert!(!offers_answer(&dismember, [PayLife; 2]));
+        dismember.answer(GameAction::SubmitPhyrexianChoices {
+            choices: vec![PayMana; 2],
+        });
+        let state = dismember.runner.state();
+        let exile = legal_actions(state).into_iter().find(|action| {
+            matches!(action, GameAction::ActivateAbility { source_id, .. }
+                if state.objects[source_id].name == "Molt Tender")
+        });
+        dismember.answer(exile.expect("Molt Tender can make mana"));
+        let WaitingFor::PayCost { choices, .. } = &dismember.runner.state().waiting_for else {
+            panic!("{:?}", dismember.runner.state().waiting_for);
+        };
+        assert_eq!(choices.len(), 90);
+        let exiled = legal_actions(dismember.runner.state()).pop();
+        dismember.answer(exiled.expect("a card can be exiled"));
+        dismember.answer(GameAction::ChooseManaColor {
+            choice: ManaChoice::SingleColor(ManaType::Black),
+            count: 1,
+        });
+        dismember.answer(GameAction::PassPriority);
+        assert_eq!((dismember.mana_spent(), dismember.runner.life(P0)), (3, 2));
+        let spell = &dismember.runner.state().objects[&dismember.spell];
+        assert_eq!(spell.zone, Zone::Stack);
+    }
+}
+
+#[test]
+fn of_many_equal_cards_for_mana_one_is_tried() {
+    // The Forest and Molt Tender make two mana, whichever card is exiled. The search can try both
+    // colors with every other card, so nothing is offered in vain.
+    let (sources, cards) = (["Forest", "Molt Tender"], vec![String::from("Island"); 90]);
+    let dismember = board_with_many(&sources, &[Zone::Graveyard], &cards, "Dismember", 20);
+    assert!(dismember.offer().is_none());
+}
+
+#[test]
+fn many_choices_for_a_mana_ability_do_not_hide_a_payment() {
+    let (hand, graveyard, battlefield) = (Zone::Hand, Zone::Graveyard, Zone::Battlefield);
+    let (tender, familiar, altar) = ("Molt Tender", "Skirge Familiar", "Phyrexian Altar");
+    for (sources, zones, kind) in [
+        // "Discard a card: Add {B}."
+        (&["Forest", familiar][..], &[hand][..], "Spell"),
+        // "Sacrifice a creature: Add one mana of any color."
+        (&["Forest", altar], &[battlefield], "Creature"),
+        // "{T}, Tap an untapped creature you control: Add one mana of any color."
+        (
+            &["Forest", "Swamp", "Springleaf Drum"],
+            &[battlefield],
+            "Creature",
+        ),
+        // Two such abilities.
+        (&["Forest", tender, tender], &[graveyard], "Spell"),
+        (&["Forest", tender, familiar], &[hand, graveyard], "Spell"),
+        (
+            &["Forest", "Springleaf Drum", altar],
+            &[battlefield],
+            "Creature",
+        ),
+    ] {
+        let cards = different_cards(kind, if kind == "Creature" { 40 } else { 90 });
+        let mut dismember = board_with_many(sources, zones, &cards, "Dismember", 20);
+        dismember.cast_to_prompt(&[ManaOrLife; 2]);
+    }
+    // Food Chain: "Exile a creature you control: Add X mana of any one color, where X is 1 plus the
+    // exiled creature's mana value. Spend this mana only to cast creature spells." Ashnod's Altar:
+    // "Sacrifice a creature: Add {C}{C}." Prophetic Prism makes that {R}, also before there is
+    // mana for every creature.
+    let prism = ["Prophetic Prism", "Graven Cairns", "Ashnod's Altar"];
+    for (sources, spell) in [
+        (&["Food Chain"][..], "Cathedral Membrane"),
+        (&prism, "Gut Shot"),
+    ] {
+        let creatures = different_cards("Creature", 80);
+        board_with_many(sources, &[battlefield], &creatures, spell, 20)
+            .cast_to_prompt(&[ManaOrLife]);
+    }
+}
+
+#[test]
+fn a_payment_is_found_wherever_the_right_card_is_among_many() {
+    let found =
+        |sources: &[&str], zone, others: Vec<String>, right: &[&str], spell, options: &[_]| {
+            let right = right.iter().map(|name| name.to_string());
+            let first = right.clone().chain(others.clone()).collect::<Vec<_>>();
+            let last = others.into_iter().chain(right).collect();
+            for cards in [first, last] {
+                board_with_many(sources, &[zone], &cards, spell, 20).cast_to_prompt(options);
+            }
+        };
+    // Jack-o'-Lantern: "{1}, Exile this card from your graveyard: Add one mana of any color." It
+    // pays for a symbol if Molt Tender exiles another card.
+    found(
+        &["Forest", "Forest", "Molt Tender"],
+        Zone::Graveyard,
+        different_cards("Spell", 90),
+        &["Jack-o'-Lantern"],
+        "Dismember",
+        &[ManaOrLife; 2],
+    );
+    // Squandered Resources: "Sacrifice a land: Add one mana of any type the sacrificed land could
+    // produce." Only the Swamps make {B}.
+    found(
+        &["Forest", "Forest", "Squandered Resources"],
+        Zone::Battlefield,
+        different_cards("Land", 50),
+        &["Swamp", "Swamp"],
+        "Dismember",
+        &[ManaOrLife; 2],
+    );
+    // Corrupted Grafstone: "{T}: Choose a color of a card in your graveyard. Add one mana of that
+    // color." It makes {R} only if Skirge Familiar discards Lightning Bolt.
+    let black = [
+        "Dark Ritual",
+        "Duress",
+        "Thoughtseize",
+        "Entomb",
+        "Reanimate",
+    ];
+    found(
+        &["Forest", "Skirge Familiar", "Corrupted Grafstone"],
+        Zone::Hand,
+        black.map(String::from).to_vec(),
+        &["Lightning Bolt"],
+        "Gut Shot",
+        &[ManaOrLife],
+    );
+}
+
+#[test]
+fn life_for_a_mana_ability_does_not_hide_a_payment_with_life() {
+    // Blood Celebrant: "{B}, Pay 1 life: Add one mana of any color." Then the 2 life for the symbol
+    // are gone, but the other four pay {3} without it.
+    let sources = [
+        "Blood Celebrant",
+        "Forest",
+        "Molt Tender",
+        "Swamp",
+        "Chromatic Star",
+    ];
+    let cards = different_cards("Spell", 11);
+    board_with_many(&sources, &[Zone::Graveyard], &cards, "Gut Shot", 2)
+        .cast_to_prompt(&[ManaOrLife]);
+}
+
+#[test]
+fn a_token_or_a_borrowed_card_is_not_the_same_to_sacrifice_as_your_own_card() {
+    // Phyrexian Tower: "{T}, Sacrifice a creature: Add {B}{B}." Molt Tender exiles the creature
+    // from your graveyard for the {W}, which a token or another player's card isn't there for.
+    let sources = ["Trinisphere", "Phyrexian Tower", "Molt Tender"];
+    let sources = [&sources[..], &["Savannah Lions"; 2]].concat();
+    for change in [
+        (|lions| lions.is_token = true) as fn(&mut GameObject),
+        |lions| lions.owner = P1,
+    ] {
+        let mut membrane = board("Cathedral Membrane", &sources, 20);
+        let state = membrane.runner.state_mut();
+        let is_lions = |id: &&ObjectId| state.objects[id].name == "Savannah Lions";
+        let first = *state.battlefield.iter().find(is_lions).expect("a creature");
+        change(state.objects.get_mut(&first).expect("a creature"));
+        state.players[0].graveyard.clear();
+        membrane.cast_to_prompt(&[ManaOrLife]);
     }
 }
 

@@ -659,10 +659,40 @@ pub(crate) fn mana_source_selections_where(
     purpose: ManaActivationPurpose,
     admits: impl Fn(&crate::game::game_object::GameObject) -> bool,
 ) -> Vec<ManaSourceSelection> {
+    let options = mana_source_options_where(state, player, purpose, admits);
+    mana_source_selections_of(state, &options)
+}
+
+/// The selections for these rows of [`mana_source_options_where`].
+pub(crate) fn mana_source_selections_of(
+    state: &GameState,
+    options: &[ManaSourceOption],
+) -> Vec<ManaSourceSelection> {
+    let mut selections = Vec::new();
+    for option in options {
+        let Some(selection) = manual_selection_for_option(state, option) else {
+            continue;
+        };
+        if !selections.contains(&selection) {
+            selections.push(selection);
+        }
+    }
+    selections.sort_by(|left, right| left.cmp_stable(right));
+    selections
+}
+
+/// What the permanents that `admits` accepts can make: a row for each type or combination of mana,
+/// also where one [`ManaSourceSelection`] asks for the color later.
+pub(crate) fn mana_source_options_where(
+    state: &GameState,
+    player: PlayerId,
+    purpose: ManaActivationPurpose,
+    admits: impl Fn(&crate::game::game_object::GameObject) -> bool,
+) -> Vec<ManaSourceOption> {
     let aura_sources = taps_for_mana_trigger_sources(state);
     let gates = mana_abilities::ManaActivationGates::compute_for(state, purpose);
     let planning_gates = mana_abilities::ManaActivationGates::compute(state);
-    let mut selections = Vec::new();
+    let mut options = Vec::new();
 
     for &object_id in &state.battlefield {
         let Some(object) = state.objects.get(&object_id) else {
@@ -672,25 +702,16 @@ pub(crate) fn mana_source_selections_where(
             continue;
         }
 
-        let options = current_mana_source_options(
+        options.extend(current_mana_source_options(
             state,
             player,
             object_id,
             &aura_sources,
             &gates,
             &planning_gates,
-        );
-        for option in options {
-            let Some(selection) = manual_selection_for_option(state, &option) else {
-                continue;
-            };
-            if !selections.contains(&selection) {
-                selections.push(selection);
-            }
-        }
+        ));
     }
-    selections.sort_by(|left, right| left.cmp_stable(right));
-    selections
+    options
 }
 
 /// CR 605.3a: Return the source rows a frozen, explicit mana selection may

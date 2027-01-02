@@ -58,7 +58,7 @@ use crate::types::statics::{
 use crate::types::zones::{CastProvenance, ExileCostSourceZone, Zone};
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::ability_utils::{
     ability_target_legality_needs_chosen_x, additional_cost_instead_spell_has_legal_targets,
@@ -30720,8 +30720,8 @@ pub(super) fn auto_tap_leaves_life(
 /// the rest of the mana and the life is left. Each ability is really used, on a copy of the game,
 /// with its costs and with what it triggers. For an offer, `one` payable bill is enough. Answers
 /// stay open after [`MANA_WINDOW_COPIES`], or where something is asked that the search doesn't
-/// answer. One listing of the legal actions searches once for all copies of a spell, and once for
-/// all its targets.
+/// answer. One listing of the legal actions searches once for each [`ManaWindowQuestion`], so once
+/// for all copies and targets of a spell that are paid in the same way.
 pub(super) fn pay_by_hand(
     mana_window: &GameState,
     player: PlayerId,
@@ -30782,7 +30782,7 @@ pub(super) fn pay_by_hand(
     };
     let known = UNTAP_WITNESS_SEARCH.with_borrow(|context| {
         let mut windows = context.mana_windows.iter();
-        let (_, known) = windows.find(|(asked, _)| *asked == question)?;
+        let (_, known) = windows.find(|(known, _)| *known == question)?;
         Some(known.clone())
     });
     if let Some(known) = known {
@@ -30797,35 +30797,98 @@ pub(super) fn pay_by_hand(
     // A board that was seen with as much life gives nothing new: Blood Celebrant ("{B}, Pay 1 life:
     // Add one mana of any color.") could go on until no life is left.
     let mut most_life = HashMap::from([(signature(&first), life_on(&first))]);
-    let mut boards = vec![first];
-    'search: while let Some(board) = boards.pop() {
-        for action in mana_actions_on(&board, player, spell_id) {
-            let Some(copy) = walk.copy_board(&board) else {
-                break 'search;
-            };
-            for after in after_exact_mana_action(copy, player, action, &mut walk) {
-                let life = life_on(&after);
-                let seen_with = most_life.entry(signature(&after)).or_insert(i32::MIN);
-                if *seen_with >= life {
-                    continue;
+    // Of boards with as much mana and life, and with sources that make the same mana, one comes
+    // first. The others only gave up another card (Molt Tender: "{T}, Exile a card from your
+    // graveyard: Add one mana of any color."). That can still matter later, so they are not left out
+    // but put off, and so are the cards that are still to choose there. Boards without the life for
+    // a payment are put off, too.
+    let mut seen = Vec::new();
+    // The last of the `bills` asks for the most mana.
+    let most_mana = bills.last().map_or(0, |(total, _)| total.mana_value()) as usize;
+    let mut put_off = VecDeque::new();
+    let mut boards = vec![ManaWindowBoard {
+        actions: mana_actions_on(&first, player, spell_id).1.into_iter(),
+        board: first,
+        remaining_steps: MANA_ABILITY_STEPS,
+        is_new: false,
+    }];
+    'search: while let Some(mut from) = boards.pop().or_else(|| put_off.pop_back()) {
+        if std::mem::take(&mut from.is_new) {
+            let open = |(answer, _): &(&mut PaymentAnswer, _)| **answer == Open;
+            for (answer, bill) in answers.iter_mut().zip(bills).filter(open) {
+                let plan = || auto_tap_leaves_life(&from.board, player, spell_id, bill);
+                match walk.charge_copy().then(plan) {
+                    Some(Some(true)) => *answer = Payable,
+                    Some(Some(false)) => {}
+                    // The other bills ask for no less mana.
+                    Some(None) => break,
+                    None => break 'search,
                 }
-                *seen_with = life;
-                let open = |(answer, _): &(&mut PaymentAnswer, _)| **answer == Open;
-                for (answer, bill) in answers.iter_mut().zip(bills).filter(open) {
-                    let plan = || auto_tap_leaves_life(&after, player, spell_id, bill);
-                    match walk.charge_copy().then(plan) {
-                        Some(Some(true)) => *answer = Payable,
-                        Some(Some(false)) => {}
-                        // The other bills ask for no less mana.
-                        Some(None) => break,
-                        None => break 'search,
-                    }
-                }
-                if !answers.contains(&Open) || one && answers.contains(&Payable) {
-                    break 'search;
-                }
-                boards.push(after);
             }
+            if !answers.contains(&Open) || one && answers.contains(&Payable) {
+                break;
+            }
+        }
+        let Some(action) = from.actions.next() else {
+            continue;
+        };
+        let Some(copy) = walk.copy_board(&from.board) else {
+            break;
+        };
+        let remaining_steps = from.remaining_steps;
+        boards.push(from);
+        let Some(board) = after_mana_action(copy, player, action) else {
+            continue;
+        };
+        if remaining_steps == 0 {
+            walk.is_open = true;
+            continue;
+        }
+        if let Some(answers) = mana_ability_answers(&board, player, &mut walk) {
+            boards.push(ManaWindowBoard {
+                board,
+                actions: answers.into_iter(),
+                remaining_steps: remaining_steps - 1,
+                is_new: false,
+            });
+            continue;
+        }
+        let life = life_on(&board);
+        let signature = signature(&board);
+        // More mana of a type than the spell costs is as good as that much.
+        let (_, mana, energy, ..) = &signature;
+        let is_useful = |at: &usize| *at < most_mana || mana[*at - most_mana] != mana[*at];
+        let useful = (0..mana.len()).filter(is_useful).map(|at| mana[at]);
+        let (mana, energy) = (useful.collect::<Vec<_>>(), *energy);
+        let seen_with = most_life.entry(signature).or_insert(i32::MIN);
+        if *seen_with >= life {
+            continue;
+        }
+        *seen_with = life;
+        // Corrupted Grafstone makes mana of the colors in the graveyard.
+        let (makes, actions) = mana_actions_on(&board, player, spell_id);
+        let outcome = (life, mana, energy, actions.clone(), makes);
+        // Blood Celebrant can take the life that a payment needs. Another ability can gain it again.
+        let has_life = |(answer, (_, life)): (&PaymentAnswer, &(_, _))| {
+            let can_pay = super::life_costs::can_pay_life_cast_or_activation_cost;
+            *answer == Open && can_pay(&board, player, *life)
+        };
+        let has_life = answers.iter().zip(bills).any(has_life);
+        let after = ManaWindowBoard {
+            board,
+            actions: actions.into_iter(),
+            remaining_steps: MANA_ABILITY_STEPS,
+            is_new: true,
+        };
+        if !has_life || seen.contains(&outcome) {
+            while let Some(prompt) = boards.pop_if(|last| last.remaining_steps < MANA_ABILITY_STEPS)
+            {
+                put_off.push_back(prompt);
+            }
+            put_off.push_front(after);
+        } else {
+            seen.push(outcome);
+            boards.push(after);
         }
     }
     if !walk.is_open {
@@ -30838,6 +30901,17 @@ pub(super) fn pay_by_hand(
             context.mana_windows.push((question, answers.to_vec()));
         }
     });
+}
+
+/// A board of [`pay_by_hand`], and what is still to try there.
+struct ManaWindowBoard {
+    board: GameState,
+    /// Mana abilities to use, or answers to what one of them asks for.
+    actions: std::vec::IntoIter<GameAction>,
+    /// How many more answers the mana ability gets. All of them where none is being used.
+    remaining_steps: u8,
+    /// Whether the payments are still to be tried.
+    is_new: bool,
 }
 
 /// What [`pay_by_hand`] is asked. Its answer is shared only where all of this is equal.
@@ -30859,12 +30933,18 @@ struct ManaWindowQuestion {
 /// answer that it asks for, and for each payment that is tried then.
 const MANA_WINDOW_COPIES: u32 = 256;
 
-/// The mana abilities that `player` can use on `board`. Of sources that are the same (two untapped
-/// Forests) only the first.
-fn mana_actions_on(board: &GameState, player: PlayerId, spell_id: ObjectId) -> Vec<GameAction> {
+/// What the permanents of `player` can make on `board`, and the mana abilities that `player` can use
+/// there: of sources that are the same (two untapped Forests) only those of the first.
+fn mana_actions_on(
+    board: &GameState,
+    player: PlayerId,
+    spell_id: ObjectId,
+) -> (Vec<super::mana_sources::ManaSourceOption>, Vec<GameAction>) {
     use super::mana_abilities::ManaActivationPurpose::Explicit;
+    use super::mana_sources::{mana_source_options_where, mana_source_selections_of};
 
-    let on_battlefield = super::mana_sources::mana_source_selections(board, player, Explicit)
+    let options = mana_source_options_where(board, player, Explicit, |_| true);
+    let on_battlefield = mana_source_selections_of(board, &options)
         .into_iter()
         .filter(|selection| {
             same_sources_first(board, selection.source.object_id) == selection.source.object_id
@@ -30881,30 +30961,44 @@ fn mana_actions_on(board: &GameState, player: PlayerId, spell_id: ObjectId) -> V
                 payment_mode: CastPaymentMode::Auto,
             },
         );
-    on_battlefield.chain(elsewhere).collect()
+    (options, on_battlefield.chain(elsewhere).collect())
 }
 
 /// The first permanent that is the same as `id` for a payment.
 fn same_sources_first(board: &GameState, id: ObjectId) -> ObjectId {
     let object = &board.objects[&id];
-    let is_same = |other: &GameObject| {
-        other.name == object.name
-            && other.controller == object.controller
-            && other.tapped == object.tapped
-            && other.attachments.is_empty()
-            && object.attachments.is_empty()
-            && other.counters(Reader::Bookkeeping) == object.counters(Reader::Bookkeeping)
-            && super::combat::has_summoning_sickness(other)
-                == super::combat::has_summoning_sickness(object)
-            && other.card_types == object.card_types
-            && other.chosen_attributes == object.chosen_attributes
-            && other.power(Reader::Rule) == object.power(Reader::Rule)
-            && other.abilities == object.abilities
-    };
     let mut battlefield = board.battlefield.iter().copied();
     battlefield
-        .find(|other| is_same(&board.objects[other]))
+        .find(|other| is_same_source(&board.objects[other], object))
         .unwrap_or(id)
+}
+
+/// Whether two permanents are the same for a payment.
+fn is_same_source(one: &GameObject, other: &GameObject) -> bool {
+    use super::combat::has_summoning_sickness;
+
+    other.name == one.name
+        && other.controller == one.controller
+        && other.tapped == one.tapped
+        && other.attachments.is_empty()
+        && one.attachments.is_empty()
+        && other.counters(Reader::Bookkeeping) == one.counters(Reader::Bookkeeping)
+        && has_summoning_sickness(other) == has_summoning_sickness(one)
+        && other.card_types == one.card_types
+        && other.chosen_attributes == one.chosen_attributes
+        && other.power(Reader::Rule) == one.power(Reader::Rule)
+        && other.abilities == one.abilities
+}
+
+/// Whether it is the same for a payment which of two cards a cost takes. What is sacrificed goes to
+/// its owner's graveyard, where another mana ability can exile a card, but not a token.
+fn is_same_card(board: &GameState, one: ObjectId, other: ObjectId) -> bool {
+    let (one, other) = (&board.objects[&one], &board.objects[&other]);
+    other.name == one.name
+        && other.zone == one.zone
+        && other.owner == one.owner
+        && other.is_token == one.is_token
+        && (one.zone != Zone::Battlefield || is_same_source(one, other))
 }
 
 /// The permanents, the mana, the energy, the hand and the graveyard.
@@ -31545,7 +31639,9 @@ fn exact_mana_ability_successors(
             remaining_copies: u32::MAX,
             is_open: false,
         };
-        after_exact_mana_action(state, player, action, &mut walk)
+        after_mana_action(state, player, action).map_or_else(Vec::new, |state| {
+            settle_exact_mana_ability_prompts(state, player, MANA_ABILITY_STEPS, &mut walk)
+        })
     })
 }
 
@@ -31606,21 +31702,21 @@ fn is_asked_for(asked: &[ManaCost], mana_type: ManaType) -> bool {
     costs.any(|cost| witness_mana_cost_accepts_mana_type(cost, mana_type))
 }
 
-/// [`exact_mana_ability_successors`] for one mana `action`.
-fn after_exact_mana_action(
+/// A walk ends open after this many answers to one mana ability.
+const MANA_ABILITY_STEPS: u8 = 3;
+
+/// The board after `player` uses a mana ability, or answers what it asks for.
+fn after_mana_action(
     mut state: GameState,
     player: PlayerId,
     action: GameAction,
-    walk: &mut ManaAbilityWalk,
-) -> Vec<GameState> {
+) -> Option<GameState> {
     // The witness clone opens its own action boundary; a spell carrier still on it belongs
     // to the outer action that called this witness.
     state.in_flight_spell_trigger_carrier = None;
-    if apply_for_seat_with_mode(&mut state, player, action, PublicFinalizeMode::RulesOnly).is_err()
-    {
-        return Vec::new();
-    }
-    settle_exact_mana_ability_prompts(state, player, 3, walk)
+    apply_for_seat_with_mode(&mut state, player, action, PublicFinalizeMode::RulesOnly)
+        .ok()
+        .map(|_| state)
 }
 
 /// Continue a bounded mana-ability reducer walk through payments, single-
@@ -31635,15 +31731,36 @@ fn settle_exact_mana_ability_prompts(
         walk.is_open = true;
         return Vec::new();
     }
+    let Some(answers) = mana_ability_answers(&state, player, walk) else {
+        return vec![state];
+    };
 
-    let actions = match &state.waiting_for {
+    answers
+        .into_iter()
+        .filter_map(|answer| {
+            let mut next = walk.copy_board(&state)?;
+            apply_for_seat_with_mode(&mut next, player, answer, PublicFinalizeMode::RulesOnly)
+                .ok()
+                .map(|_| settle_exact_mana_ability_prompts(next, player, remaining_steps - 1, walk))
+        })
+        .flatten()
+        .collect()
+}
+
+/// The answers to what a mana ability asks for; `None` once it is done.
+fn mana_ability_answers(
+    state: &GameState,
+    player: PlayerId,
+    walk: &mut ManaAbilityWalk,
+) -> Option<Vec<GameAction>> {
+    let answers = match &state.waiting_for {
         WaitingFor::Priority {
             player: waiting_player,
         }
         | WaitingFor::ManaPayment {
             player: waiting_player,
             ..
-        } if *waiting_player == player => return vec![state],
+        } if *waiting_player == player => return None,
         WaitingFor::PayManaAbilityMana {
             player: waiting_player,
             options,
@@ -31672,9 +31789,15 @@ fn settle_exact_mana_ability_prompts(
         } if *waiting_player == player
             && (walk.answers_all || matches!(kind, PayCostKind::Sacrifice)) =>
         {
+            let is_first = |(at, card): &(usize, &ObjectId)| {
+                let mut before = choices[..*at].iter();
+                !walk.answers_all || !before.any(|other| is_same_card(state, *other, **card))
+            };
             choices
                 .iter()
-                .map(|&card| GameAction::SelectCards { cards: vec![card] })
+                .enumerate()
+                .filter(is_first)
+                .map(|(_, &card)| GameAction::SelectCards { cards: vec![card] })
                 .collect()
         }
         WaitingFor::ChooseManaColor {
@@ -31744,17 +31867,7 @@ fn settle_exact_mana_ability_prompts(
             Vec::new()
         }
     };
-
-    actions
-        .into_iter()
-        .filter_map(|action| {
-            let mut next = walk.copy_board(&state)?;
-            apply_for_seat_with_mode(&mut next, player, action, PublicFinalizeMode::RulesOnly)
-                .ok()
-                .map(|_| settle_exact_mana_ability_prompts(next, player, remaining_steps - 1, walk))
-        })
-        .flatten()
-        .collect()
+    Some(answers)
 }
 
 /// Visits each concrete two-step mana route where one ordinary producer funds a
