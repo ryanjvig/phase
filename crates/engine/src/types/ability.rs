@@ -2521,7 +2521,8 @@ pub struct SpellContext {
     /// stack).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_damage_batch: Option<Box<ParkedDamageBatch>>,
-    /// Typed SearchLibrary intent for a face-down Exile destination.
+    /// CR 406.3: typed intent for a face-down Exile destination. Concealment
+    /// only: permission to look at the cards is a separate grant.
     /// This is carried in the existing resolution context so it survives
     /// ordinary ability-chain handoffs without widening every ability literal.
     #[serde(default, skip_serializing_if = "ExileConcealment::is_public")]
@@ -2928,9 +2929,13 @@ pub struct SpellContext {
     /// CR 101.4b: The seat this public quality choice is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_quality_choice_seat: Option<PlayerId>,
-    /// CR 805.6: outstanding teammates on the first leg of a table quality group.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub table_quality_choice_team: Vec<PlayerId>,
+    /// CR 805.6: outstanding teammates on the first leg of a scoped instruction.
+    #[serde(
+        default,
+        rename = "table_quality_choice_team",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pending_team_seats: Vec<PlayerId>,
     /// CR 608.2c + CR 608.2d: the per-object player assignment this ability
     /// has made while resolving — for each member of a population its
     /// repetition iterated, the player its own choice chose for that member

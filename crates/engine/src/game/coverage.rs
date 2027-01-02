@@ -2209,6 +2209,9 @@ fn fmt_quantity_ref(qty: &QuantityRef) -> String {
         QuantityRef::DistinctCounterKindsAmong { filter } => {
             format!("# of counter kinds among {}", fmt_target(filter))
         }
+        QuantityRef::VotesReceived { player } => {
+            format!("votes received ({})", fmt_player_scope(player))
+        }
         QuantityRef::VoteCount { choice_index } => format!("# of votes for choice {choice_index}"),
         QuantityRef::DieResultCount { filter, tally } => {
             let noun = match tally {
@@ -12870,10 +12873,10 @@ fn record_player_count_attr_support(
 }
 
 /// Coverage for the windowed history families read by
-/// `effects::candidate_player_scalar`. Both life-loss windows are readable.
-/// A this-turn spell attr, a filtered last-turn spell attr, `CardsCycled`, and
-/// `DamageDealtThisTurn` (both windows) fail closed in that reader and must
-/// remain `Unhandled`. Other attrs are unchanged.
+/// `effects::candidate_player_scalar_with_state`. Life loss and an unfiltered
+/// spell count are readable over both windows. A filtered spell count,
+/// `CardsCycled`, and `DamageDealtThisTurn` (both windows) fail closed in that
+/// reader and must remain `Unhandled`. Other attrs are unchanged.
 fn window_attr_support(attr: &QuantityRef) -> FeatureSupport {
     use FeatureSupport::*;
     match attr {
@@ -12969,6 +12972,7 @@ fn window_attr_support(attr: &QuantityRef) -> FeatureSupport {
         | QuantityRef::EnergyPaidOrLostThisTurn
         | QuantityRef::BendTypesThisTurn
         | QuantityRef::LifeGained { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -13506,6 +13510,7 @@ fn quantity_ref_feature(qref: &QuantityRef) -> (&'static str, FeatureSupport) {
         }
         QuantityRef::DistinctCounterKindsAmong { .. } => ("DistinctCounterKindsAmong", Handled),
         QuantityRef::VoteCount { .. } => ("VoteCount", Handled),
+        QuantityRef::VotesReceived { .. } => ("VotesReceived", Handled),
         QuantityRef::DieResultCount { .. } => ("DieResultCount", Handled),
         QuantityRef::CoinFlipCount { .. } => ("CoinFlipCount", Handled),
         QuantityRef::PreviousEffectAmount { .. } => ("PreviousEffectAmount", Handled),
@@ -28802,9 +28807,10 @@ have been revealed, Aggressive Detective deals 2 damage to each opponent.";
     }
 
     /// C5 (D3): Check coverage at both the top-level quantity and nested
-    /// candidate attr positions. The candidate reader supports both life-loss
-    /// windows, but only the unfiltered last-turn spell count. The unmodified
-    /// Howler face is the positive control for the substituted conditions.
+    /// candidate attr positions. The candidate reader supports life loss and an
+    /// unfiltered spell count over both windows, but no filtered spell count. The
+    /// unmodified Howler face is the positive control for the substituted
+    /// conditions.
     #[test]
     fn windowed_history_coverage_distinguishes_supported_payloads() {
         let supported_with = |condition: TriggerCondition| {
@@ -28819,8 +28825,13 @@ have been revealed, Aggressive Detective deals 2 damage to each opponent.";
                 window,
             })
         };
-        assert!(supported_with(spell_attr(None, TurnWindow::LastTurn)));
         for window in [TurnWindow::ThisTurn, TurnWindow::LastTurn] {
+            assert!(supported_with(spell_attr(None, window)));
+            // Nested attr the per-candidate reader fails closed on.
+            assert!(!supported_with(spell_attr(
+                Some(TargetFilter::Typed(TypedFilter::creature())),
+                window
+            )));
             assert!(supported_with(existential_over_attr(
                 QuantityRef::LifeLost {
                     player: PlayerScope::ScopedPlayer,
@@ -28838,12 +28849,6 @@ have been revealed, Aggressive Detective deals 2 damage to each opponent.";
                 rhs: QuantityExpr::Fixed { value: 1 },
             }));
         }
-        // Nested attrs the per-candidate reader fails closed on.
-        assert!(!supported_with(spell_attr(
-            Some(TargetFilter::Typed(TypedFilter::creature())),
-            TurnWindow::LastTurn
-        )));
-        assert!(!supported_with(spell_attr(None, TurnWindow::ThisTurn)));
         // Top-level filtered last-turn spell count: no per-spell data survives.
         assert!(!supported_with(TriggerCondition::QuantityComparison {
             lhs: QuantityExpr::Ref {

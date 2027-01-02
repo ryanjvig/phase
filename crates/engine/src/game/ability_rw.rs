@@ -113,7 +113,7 @@ use crate::types::ability::{
     NameStickerSet, ObjectProperty, ObjectScope, PlayerFilter, PlayerScope, PtValue, QuantityExpr,
     QuantityRef, ReciprocalZoneChoiceRole, RepeatContinuation, ReplacementDefinition,
     ResolvedAbility, StaticCondition, StaticDefinition, TargetFilter, TokenAttackDestination,
-    TriggerCondition, TriggerDefinition, TurnJournalKind, TypeFilter, TypedFilter,
+    TriggerCondition, TriggerDefinition, TurnJournalKind, TypeFilter, TypedFilter, VoteSubject,
     ZoneChoiceCandidateSource, ZoneRef,
 };
 use crate::types::ability::{CopyRetargetPermission, CopyTargetReferent};
@@ -2469,6 +2469,7 @@ fn legacy_quantity_ref(x: &QuantityRef) -> bool {
         | QuantityRef::LifeLost { .. }
         | QuantityRef::LifeGained { .. }
         | QuantityRef::DamageDealtThisTurn { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -4057,9 +4058,11 @@ fn legacy_effect(x: &Effect) -> bool {
         Effect::Vote {
             per_choice_effect,
             starting_with,
+            subject,
             ..
         } => {
             legacy_controller_ref(starting_with)
+                || matches!(subject, VoteSubject::Players { candidates } if legacy_player_filter(candidates))
                 || per_choice_effect.iter().any(|d| legacy_definition(d))
         }
         Effect::ExileTopCardContest { winner_effect } => legacy_definition(winner_effect),
@@ -6956,13 +6959,13 @@ fn rw_effect(
             starting_with,
             voter_scope: _,
             tally_mode: _,
-            // CR 701.38a/b: visibility is reveal-timing only (inert); subject's
-            // Objects case is an unmodeled residual of this incomplete arm (which
-            // also drops outcome_template) — not introduced by the rebase.
-            subject: _,
+            subject,
             visibility: _,
         } => {
             let mut p = rw_controller_ref(starting_with);
+            if let VoteSubject::Players { candidates } = subject {
+                p.merge(rw_player_filter(candidates));
+            }
             for b in per_choice_effect {
                 walk_definition(b, chain_root, chain_move_owner, pscope, &mut p);
             }
@@ -7508,6 +7511,11 @@ fn rw_quantity_ref(x: &QuantityRef) -> RwProfile {
         QuantityRef::LifeTotal { player: _ } | QuantityRef::LifeAboveStarting => {
             reads_player_of(StateKind::PlayerLife)
         }
+        QuantityRef::VotesReceived { player } => {
+            let mut p = rw_player_scope(player);
+            p.bind_per_member();
+            p
+        }
         QuantityRef::StartingLifeTotal { player } => rw_player_scope(player),
         // CR 103.2a: the starting-deck latch lives on the player — same
         // player-scope read profile as the starting-life snapshot.
@@ -7923,8 +7931,8 @@ fn rw_ability_condition(x: &AbilityCondition) -> RwProfile {
                 p
             };
             // CR 122.1 + CR 603.3b: a counter leaf reads the referent's counters, so a
-            // sibling that puts or removes counters must feed this condition (Hadana's
-            // Climb, the Ordeals); a fail-open read would let two such triggers auto-order.
+            // sibling that puts or removes counters must feed this condition;
+            // a fail-open read would let two such triggers auto-order.
             if !*use_lki
                 && crate::types::ability::filter_contains_filter_prop(filter, &|prop| {
                     matches!(prop, FilterProp::Counters { .. })
@@ -11360,9 +11368,12 @@ mod tests {
             "a bare creature filter does not exclude"
         );
 
-        // Ordeal shape: source Aura reads its own 3-counter quest, event-object
-        // write puts a counter on the enchanted creature (TriggeringSource).
-        let ordeal = cond(
+        // A gate on the source's own counters after a counter on the event object
+        // (TriggeringSource). No printed card pairs this with an attached subject; the
+        // nearest is Support Mission ("Put a +1/+1 counter on that creature. If this
+        // enchantment has five or more quest counters on it, instead put two +1/+1
+        // counters on that creature."). The Ordeals gate on the event object instead.
+        let own_counter_gate = cond(
             ra(put_counter(qfix(1), TargetFilter::TriggeringSource)),
             qcheck(counters_src(), 3),
         );
@@ -11375,7 +11386,10 @@ mod tests {
             true,
             SourceCensus::unknown(),
         );
-        assert!(!profiles_conflict(&ability_rw_profile(&ordeal), &pos));
+        assert!(!profiles_conflict(
+            &ability_rw_profile(&own_counter_gate),
+            &pos
+        ));
         // NEG: SelfRef ⇒ excludes=false ⇒ the counter write feeds the read ⇒ conflict.
         let neg = gs(
             true,
@@ -11385,7 +11399,10 @@ mod tests {
             true,
             SourceCensus::unknown(),
         );
-        assert!(profiles_conflict(&ability_rw_profile(&ordeal), &neg));
+        assert!(profiles_conflict(
+            &ability_rw_profile(&own_counter_gate),
+            &neg
+        ));
     }
 
     /// §L7 (CR 608.2c + CR 603.3b): an `ObjectsShareQuality` operand that is the

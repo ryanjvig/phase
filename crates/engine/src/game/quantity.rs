@@ -2706,6 +2706,7 @@ fn quantity_ref_uses_unspent_mana(qty: &QuantityRef) -> bool {
         | QuantityRef::EnergyPaidOrLostThisTurn
         | QuantityRef::BendTypesThisTurn
         | QuantityRef::LifeGained { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -3069,6 +3070,7 @@ fn quantity_ref_uses_object_count(qty: &QuantityRef) -> bool {
         | QuantityRef::EnergyPaidOrLostThisTurn
         | QuantityRef::BendTypesThisTurn
         | QuantityRef::LifeGained { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -3411,6 +3413,7 @@ fn quantity_ref_characteristic_reads(qty: &QuantityRef, depth: u32) -> Character
         | QuantityRef::EnergyPaidOrLostThisTurn
         | QuantityRef::BendTypesThisTurn
         | QuantityRef::LifeGained { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -3720,6 +3723,7 @@ fn entered_object_perturbs_quantity_ref(
         | QuantityRef::EnergyPaidOrLostThisTurn
         | QuantityRef::BendTypesThisTurn
         | QuantityRef::LifeGained { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -7404,6 +7408,16 @@ fn resolve_ref_exact(
         QuantityRef::DistinctCounterKindsAmong { filter } => {
             usize_to_i32_saturating(distinct_counter_kinds_among(state, filter, &filter_ctx).len())
         }
+        // CR 701.38b: ballots that named the player this quantity is about.
+        QuantityRef::VotesReceived { player } => resolve_per_player_history_scalar(
+            state,
+            player,
+            controller,
+            ctx,
+            targets,
+            ability,
+            |p| votes_received(state, p.id),
+        ),
         // CR 701.38 + CR 608.2c: Number of votes tallied for `choice_index`,
         // counting ballots (not voters) from `state.last_vote_ballots`. Summing
         // ballots — rather than counting distinct voters — is the consequence of
@@ -7565,8 +7579,10 @@ fn resolve_ref_exact(
                     .sum();
                 usize_to_i32_saturating(total)
             } else {
+                // CR 800.4i: spells cast by a player who has since left the game
+                // still count.
                 usize_to_i32_saturating(
-                    scoped_players(state, scope, ctx, controller)
+                    history_scoped_players(state, scope, ctx, controller)
                         .filter_map(|player| state.spells_cast_this_turn_by_player.get(&player.id))
                         .map(|list| match filter {
                             None => list.len(),
@@ -8636,9 +8652,10 @@ fn scoped_players_matching<'a>(
         // CR 104.5 + CR 800.4 + CR 800.4a: a player who has left the game is
         // not part of the live population these two scopes range over, and
         // CR 800.4a takes their owned objects out of the game with them. So
-        // neither their player counters (CR 122.1) nor their zone and
-        // spell-cast counts may contribute to an "each player" / "each
-        // opponent" total. Match the live-player exclusion used by
+        // neither their player counters (CR 122.1) nor their zone counts may
+        // contribute to an "each player" / "each opponent" total. Their past
+        // actions still can (CR 800.4i); `history_scoped_players` reads those.
+        // Match the live-player exclusion used by
         // `resolve_per_player_scalar`; the opponent scope additionally uses
         // the shared team-aware relationship below. This does not redefine
         // the separate `PlayerScope` aggregation readers.
@@ -11453,6 +11470,17 @@ where
     }
 }
 
+/// CR 701.38d: count ballots, including multiple votes by the same player.
+pub(crate) fn votes_received(state: &GameState, player: PlayerId) -> i32 {
+    usize_to_i32_saturating(
+        state
+            .votes_received_this_resolution
+            .iter()
+            .filter(|&&id| id == player)
+            .count(),
+    )
+}
+
 /// CR 119.3 + CR 121.1 + CR 800.4i + CR 102.3: aggregate per-player action
 /// tallies, including life lost/gained and cards drawn this turn. Actions already
 /// taken remain visible after a player leaves: the life-change rulings on Neheb,
@@ -11460,7 +11488,7 @@ where
 /// Opponent aggregates exclude teammates but retain departed opponents;
 /// all-player aggregates retain departed players too. Single-player scopes
 /// delegate to `resolve_per_player_scalar`. The player-count twin (life changes and
-/// last-turn spell casts, CR 800.4i) is `player_filter_reads_life_history`.
+/// spell casts, CR 800.4i) is `player_filter_reads_life_history`.
 fn resolve_per_player_history_scalar<F>(
     state: &GameState,
     scope: &PlayerScope,
@@ -11529,19 +11557,17 @@ fn player_filter_reads_life_history(filter: &PlayerFilter) -> bool {
         //
         // CR 800.4i: "If an effect requires information from the game about
         // actions players have taken, the effect can find actions that were
-        // taken by a player who has left the game." A spell cast last turn is
-        // such an action ("a player cast two or more spells last turn", Gatstaf
-        // Howler), so the last-turn spell attr joins the life-change attrs.
+        // taken by a player who has left the game." Casting a spell is such an
+        // action ("a player cast two or more spells last turn", Gatstaf Howler;
+        // "an opponent cast three or more spells this turn", Mindbreak Trap), so
+        // the spell attr joins the life-change attrs.
         PlayerFilter::PlayerAttribute { attr, .. } => matches!(
             attr.as_ref(),
             QuantityRef::LifeLost { .. }
                 | QuantityRef::LifeGained {
                     basis: LifeGainBasis::ThisTurn(_)
                 }
-                | QuantityRef::SpellsCast {
-                    window: TurnWindow::LastTurn,
-                    ..
-                }
+                | QuantityRef::SpellsCast { .. }
         ),
         _ => false,
     }
@@ -22934,6 +22960,55 @@ mod tests {
             0,
             "Controller scope must not count opponent spells"
         );
+    }
+
+    /// CR 800.4i: "spells cast this turn" still finds the casts of a player who has
+    /// left the game, for all players and for opponents as a group. The unfiltered
+    /// count is the one Thrasta, Tempest's Roar and Delightful Discovery read; the
+    /// creature filter is Lure of Prey's.
+    #[test]
+    fn spells_cast_this_turn_counts_a_departed_players_casts() {
+        let record = |core_type| SpellCastRecord {
+            core_types: vec![core_type],
+            ..Default::default()
+        };
+        let mut state = GameState::new(crate::types::format::FormatConfig::free_for_all(), 3, 0);
+        for (player, records) in [
+            (PlayerId(1), vec![record(CoreType::Creature)]),
+            (
+                PlayerId(2),
+                vec![record(CoreType::Creature), record(CoreType::Instant)],
+            ),
+        ] {
+            state
+                .spells_cast_this_turn_by_player
+                .insert(player, crate::im::Vector::from(records));
+        }
+        crate::game::elimination::eliminate_player(
+            &mut state,
+            PlayerId(2),
+            crate::types::events::LossReason::Conceded,
+            &mut Vec::new(),
+        );
+        assert!(state.players[2].is_eliminated);
+
+        let creature = TargetFilter::Typed(TypedFilter::creature());
+        for scope in [CountScope::All, CountScope::Opponents] {
+            for (filter, expected) in [(None, 3), (Some(creature.clone()), 2)] {
+                let expr = QuantityExpr::Ref {
+                    qty: QuantityRef::SpellsCast {
+                        scope: scope.clone(),
+                        filter: filter.clone(),
+                        window: TurnWindow::ThisTurn,
+                    },
+                };
+                assert_eq!(
+                    resolve_quantity(&state, &expr, PlayerId(0), ObjectId(0)),
+                    expected,
+                    "{scope:?} {filter:?}: P1's cast plus the departed P2's"
+                );
+            }
+        }
     }
 
     // --- SpellsCast own-cast exclusion marker (CR 400.7 / CR 601.2i) ---

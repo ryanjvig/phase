@@ -7008,6 +7008,25 @@ fn parse_for_each_energy_paid_or_lost_this_turn(input: &str) -> OracleResult<'_,
     Ok((rest, QuantityRef::EnergyPaidOrLostThisTurn))
 }
 
+/// CR 109.5 + CR 102.3 + CR 601.2i: "spell[s] your opponents have cast this
+/// turn" counts the spells that became cast by the controller's opponents
+/// (Delightful Discovery).
+fn parse_for_each_opponent_spells_cast_this_turn(input: &str) -> OracleResult<'_, QuantityRef> {
+    value(
+        QuantityRef::SpellsCast {
+            scope: CountScope::Opponents,
+            filter: None,
+            window: TurnWindow::ThisTurn,
+        },
+        (
+            tag("spell"),
+            opt(tag("s")),
+            tag(" your opponents have cast this turn"),
+        ),
+    )
+    .parse(input)
+}
+
 /// CR 106.4: "unspent [color] mana you have" counts floating mana in the
 /// controller's mana pool.
 fn parse_for_each_unspent_mana(input: &str) -> OracleResult<'_, QuantityRef> {
@@ -7140,6 +7159,34 @@ pub(crate) fn parse_cards_named_like_cost_modified_spell(
             filter: TargetFilter::Typed(typed),
         },
     ))
+}
+
+/// "other spell[s] cast this turn": the phrase only. Each caller lowers it for
+/// the moment it is read: before the spell's own cast is recorded (CR 601.2f)
+/// or after (CR 601.2i).
+pub(crate) fn parse_other_spells_cast_this_turn(input: &str) -> OracleResult<'_, ()> {
+    value(
+        (),
+        (tag("other spell"), opt(tag("s")), tag(" cast this turn")),
+    )
+    .parse(input)
+}
+
+/// CR 601.2f + CR 601.2i: in a spell cost modifier the spell being cast has not
+/// become cast yet, so every spell cast this turn is an "other" spell (Thrasta,
+/// Tempest's Roar). An earlier cast of the same card counts (CR 400.7).
+pub(crate) fn parse_other_spells_cast_at_cost_determination(
+    input: &str,
+) -> OracleResult<'_, QuantityRef> {
+    value(
+        QuantityRef::SpellsCast {
+            scope: CountScope::All,
+            filter: None,
+            window: TurnWindow::ThisTurn,
+        },
+        parse_other_spells_cast_this_turn,
+    )
+    .parse(input)
 }
 
 /// CR 108.3 + CR 400.1 + CR 716.2a: "card[s] you own in <zone> [and in
@@ -7292,6 +7339,23 @@ fn parse_population_player_anaphor(input: &str) -> OracleResult<'_, ()> {
     .parse(input)
 }
 
+/// CR 701.38b: "who received no votes" tests the scoped player's votes for zero.
+pub(crate) fn parse_received_no_votes_clause(
+    input: &str,
+) -> OracleResult<'_, (QuantityRef, Comparator, i32)> {
+    value(
+        (
+            QuantityRef::VotesReceived {
+                player: PlayerScope::ScopedPlayer,
+            },
+            Comparator::EQ,
+            0,
+        ),
+        (tag("who received "), tag("no "), tag("votes")),
+    )
+    .parse(input)
+}
+
 fn parse_for_each_clause_ref_with_they_controller<'a>(
     input: &'a str,
     antecedents: &PlayerAntecedents,
@@ -7310,6 +7374,18 @@ fn parse_for_each_clause_ref_with_they_controller<'a>(
         parse_event_context_opponent_dealt_damage,
         // Nested to keep the outer `alt` within nom's tuple arity.
         alt((
+            // CR 701.38b + CR 109.5: distinguish the affected player from "you".
+            map(
+                (
+                    tag("vote "),
+                    alt((
+                        value(PlayerScope::ScopedPlayer, tag("they")),
+                        value(PlayerScope::Controller, tag("you")),
+                    )),
+                    tag(" received"),
+                ),
+                |(_, player, _)| QuantityRef::VotesReceived { player },
+            ),
             parse_for_each_card_drawn_this_way,
             parse_for_each_die_result,
         )),
@@ -7441,6 +7517,7 @@ fn parse_for_each_clause_ref_with_they_controller<'a>(
             parse_for_each_unspent_mana,
             parse_for_each_energy_paid_or_lost_this_turn,
             parse_for_each_energy_paid_this_way,
+            parse_for_each_opponent_spells_cast_this_turn,
         )),
         parse_for_each_distinct_colors_among_permanents,
         // CR 122.1: "kind of counter on/among <filter>" (Bribe Taker). Placed
@@ -16735,6 +16812,20 @@ mod tests {
                 "{rejected:?} is not a quantity controller suffix"
             );
         }
+    }
+
+    #[test]
+    fn votes_received_bind_the_pronoun() {
+        for (phrase, player) in [
+            ("vote they received", PlayerScope::ScopedPlayer),
+            ("vote you received", PlayerScope::Controller),
+        ] {
+            assert_eq!(
+                parse_for_each_clause_ref_complete(phrase).unwrap().1,
+                QuantityRef::VotesReceived { player }
+            );
+        }
+        assert!(parse_for_each_clause_ref_complete("vote they cast").is_err());
     }
 
     /// CR 305.6 + CR 601.2f: domain must be reachable through the `for each`
