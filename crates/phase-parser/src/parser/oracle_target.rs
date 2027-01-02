@@ -1180,6 +1180,17 @@ pub fn parse_fight_target<'a>(text: &'a str, ctx: &mut ParseContext) -> (TargetF
     parse_target_with_ctx(text, ctx)
 }
 
+pub(super) fn plural_chosen_object(input: &str) -> OracleResult<'_, ()> {
+    let (input, _) = tag("the chosen ").parse(input)?;
+    alt((
+        |i| parse_word_bounded(i, "artifacts"),
+        |i| parse_word_bounded(i, "creatures"),
+        |i| parse_word_bounded(i, "lands"),
+        |i| parse_word_bounded(i, "permanents"),
+    ))
+    .parse(input)
+}
+
 /// Context-aware target parser that additionally reports whether the phrase
 /// used the "target" keyword (`TargetKeyword`) or a descriptor scope
 /// (`Descriptor`). CR 115.1 + Whitemane Lion ruling distinguishes these for
@@ -2416,6 +2427,16 @@ fn parse_target_with_referent<'a>(
             &text[lower.len() - rest_lower.len()..],
             syntax,
         );
+    }
+
+    // CR 608.2c: only a preceding target choice supplies this group.
+    if ctx.parent_target_is_chosen {
+        if let Some(((), rest)) = nom_on_lower(text, &lower, |input| {
+            let (input, _) = tag("each of ").parse(input)?;
+            plural_chosen_object(input)
+        }) {
+            return (TargetFilter::ParentTarget, rest, syntax);
+        }
     }
 
     // CR 608.2c: "each of those <type>" — anaphoric reference to objects
@@ -7025,8 +7046,8 @@ pub(crate) fn is_adjective_prefix_prop(prop: &FilterProp) -> bool {
             // named jiang yanggu") would empty that leg's match set. Named is
             // inherently leg-local, the same class as HasKeywordKind/WithKeyword.
             // This is defense-in-depth: no current card routes a `Named` leg
-            // through the Or distributor (name-disjunction cards either use bare
-            // "and", which takes the dual-filter MatchEachFilter path and never
+            // through the Or distributor (name-disjunction cards either use "and"
+            // or "and/or", which takes the dual-filter MatchEachFilter path and never
             // reaches this distributor, or carry `Named` on every leg and are
             // deduped by `same_kind`), but excluding it future-proofs the guard.
             | FilterProp::Named { .. }
@@ -7223,6 +7244,7 @@ fn prop_reads_creature_pt(prop: &FilterProp) -> bool {
         | FilterProp::Transformed
         | FilterProp::TargetsOnly { .. }
         | FilterProp::Targets { .. }
+        | FilterProp::CastWithManaFrom { .. }
         | FilterProp::CouldBeTargetedByTriggeringSpell
         | FilterProp::HasXInManaCost
         | FilterProp::HasXInActivationCost
@@ -20810,6 +20832,23 @@ mod tests {
         let (filter, rest) = parse_target("the token");
         assert_eq!(filter, TargetFilter::ParentTarget);
         assert_eq!(rest, "");
+    }
+
+    // CR 608.2c: a plural choice needs a target antecedent.
+    #[test]
+    fn chosen_group_damage_plural_objects_require_a_target_choice() {
+        let mut ctx = ParseContext {
+            parent_target_is_chosen: true,
+            ..ParseContext::default()
+        };
+        for noun in ["artifacts", "creatures", "lands", "permanents"] {
+            let text = format!("each of the chosen {noun}");
+            assert_eq!(
+                parse_target_with_ctx(&text, &mut ctx),
+                (TargetFilter::ParentTarget, "")
+            );
+            assert_ne!(parse_target(&text).0, TargetFilter::ParentTarget);
+        }
     }
 
     #[test]

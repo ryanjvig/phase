@@ -1962,9 +1962,10 @@ fn modal_assignment_for_indices(
     }
 }
 
-/// The face-a-dilemma rule (absent from the pinned rules edition) counts one
-/// dilemma for the mode chooser under CR 700.2a, CR 700.2b, or CR 700.2e, and
-/// none when zero modes are chosen (CR 603.3c removes a zero-mode trigger).
+/// CR 700.17: a player faces a dilemma whenever they choose one or more modes
+/// for a spell or ability. That is one dilemma for the mode chooser under CR
+/// 700.2a, CR 700.2b, or CR 700.2e, and none when zero modes are chosen (CR
+/// 603.3c removes a zero-mode trigger).
 ///
 /// The selection procedure does not change the chooser: a "choose one at
 /// random" trigger (Cult of Skaro) is still the controller's mode choice.
@@ -4031,17 +4032,18 @@ fn generate_target_assignments_with_limit(
 }
 
 /// CR 601.2c: Assign chosen targets to the correct effects in the ability chain.
-/// On a coin chain with a multi-target node, `targets` is a positional prefix of
-/// the announced slot vector (`chain_needs_announced_group_ends`); everywhere
-/// else it is the compact declared order.
+/// On a coin chain with a multi-target node (`chain_needs_announced_group_ends`)
+/// and within a per-player target group, `targets` is a positional prefix of the
+/// announced slots, seats included; everywhere else it is the compact declared
+/// order. A choice that declines a slot before a filled one goes through
+/// `assign_selected_slots_in_chain`.
 pub fn assign_targets_in_chain(
     state: &GameState,
     ability: &mut ResolvedAbility,
     targets: &[TargetRef],
 ) -> Result<(), EngineError> {
     if per_player_target_fanout_population(ability).is_some() || !chain_has_target_sink(ability) {
-        ability.set_unpinned_targets(targets.to_vec());
-        record_root_target_slots(ability);
+        store_target_group(ability, targets.to_vec());
         ability.capture_target_incarnations_recursive(state);
         return Ok(());
     }
@@ -4070,7 +4072,10 @@ pub fn assign_targets_in_chain(
             "Unused selected targets".to_string(),
         ));
     }
-    debug_assert_eq!(declared_targets_in_chain(ability), targets);
+    debug_assert_eq!(
+        declared_targets_in_chain(ability),
+        declared_selection(state, ability, targets.iter().map(Some))
+    );
     stamp_other_batch_source_targets(ability);
     ability.capture_target_incarnations_recursive(state);
     restamp_chosen_group_targets(ability);
@@ -4155,8 +4160,7 @@ pub fn assign_selected_slots_in_chain(
 ) -> Result<(), EngineError> {
     let chosen: Vec<TargetRef> = selected_slots.iter().flatten().cloned().collect();
     if per_player_target_fanout_population(ability).is_some() || !chain_has_target_sink(ability) {
-        ability.set_unpinned_targets(chosen);
-        record_root_target_slots(ability);
+        store_target_group(ability, chosen);
         ability.capture_target_incarnations_recursive(state);
         return Ok(());
     }
@@ -4179,16 +4183,16 @@ pub fn assign_selected_slots_in_chain(
 }
 
 /// CR 601.2c: assign one legal completion from `walk_target_completions`,
-/// whose declined optional slots stay `None` at their own index. A coin chain
-/// with a multi-target node goes through the slot authority so a mid-vector
-/// decline keeps its position; every other chain keeps the flattened reading
-/// it has always used.
+/// whose declined optional slots stay `None` at their own index. Coin groups
+/// and per-player groups need the position of each decline.
 pub(crate) fn assign_target_completion_in_chain(
     state: &GameState,
     ability: &mut ResolvedAbility,
     selected_slots: &[Option<TargetRef>],
 ) -> Result<(), EngineError> {
-    if chain_needs_announced_group_ends(ability) {
+    if chain_needs_announced_group_ends(ability)
+        || (selected_slots.iter().any(Option::is_none) && announces_fanout(ability))
+    {
         return assign_selected_slots_in_chain(state, ability, selected_slots);
     }
     let targets: Vec<TargetRef> = selected_slots.iter().flatten().cloned().collect();
@@ -4212,12 +4216,67 @@ fn assign_cleared_selected_slots(
     }
     debug_assert_eq!(
         declared_targets_in_chain(ability),
-        selected_slots.iter().flatten().cloned().collect::<Vec<_>>()
+        declared_selection(state, ability, selected_slots.iter().map(Option::as_ref))
     );
     stamp_other_batch_source_targets(ability);
     ability.capture_target_incarnations_recursive(state);
     restamp_chosen_group_targets(ability);
     Ok(())
+}
+
+/// CR 601.2c: writes a whole announced group to one node, per-player seats included.
+fn store_target_group(ability: &mut ResolvedAbility, targets: Vec<TargetRef>) {
+    ability.set_unpinned_targets(targets);
+    record_root_target_slots(ability);
+}
+
+/// The slots the per-player group on this node announces: a seat and its objects
+/// for each player.
+fn fanout_slots(
+    state: &GameState,
+    ability: &ResolvedAbility,
+) -> Result<Vec<TargetSelectionSlot>, EngineError> {
+    let mut acc = SlotAccumulator::default();
+    collect_per_player_target_fanout_slots(state, ability, &mut acc).map_err(EngineError::from)?;
+    Ok(acc.slots)
+}
+
+fn announces_fanout(ability: &ResolvedAbility) -> bool {
+    let mut found = false;
+    walk_announced_nodes(ability, &mut |node, _| {
+        found |= per_player_target_fanout_population(node).is_some();
+    });
+    found
+}
+
+/// CR 115.10a: the chosen targets of a selection, without the per-player seats,
+/// which name a player but don't target them.
+fn declared_selection<'a>(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    selections: impl Iterator<Item = Option<&'a TargetRef>>,
+) -> Vec<TargetRef> {
+    if !announces_fanout(ability) {
+        return selections.flatten().cloned().collect();
+    }
+    let specs = target_slot_specs(state, ability);
+    selections
+        .enumerate()
+        .filter_map(|(i, target)| {
+            if specs.get(i).is_some_and(|spec| {
+                matches!(
+                    spec.instance,
+                    TargetInstanceId::Fanout {
+                        role: FanoutSlotRole::Binder,
+                        ..
+                    }
+                )
+            }) {
+                return None;
+            }
+            target.cloned()
+        })
+        .collect()
 }
 
 /// Records the chosen slots of an assignment that wrote all its targets to the
@@ -8110,6 +8169,7 @@ fn filter_prop_contains_quantity_scope(prop: &FilterProp, scope: ObjectScope) ->
         | FilterProp::FaceDown
         | FilterProp::Transformed
         | FilterProp::TargetsOnly { .. }
+        | FilterProp::CastWithManaFrom { .. }
         | FilterProp::Targets { .. }
         | FilterProp::CouldBeTargetedByTriggeringSpell
         | FilterProp::HasXInManaCost
@@ -8480,6 +8540,7 @@ fn filter_prop_contains_chosen_x_ref(prop: &FilterProp) -> bool {
         FilterProp::CanEnchant { target } => target_filter_contains_chosen_x_ref(target),
         FilterProp::DifferentNameFrom { filter }
         | FilterProp::TargetsOnly { filter }
+        | FilterProp::CastWithManaFrom { filter }
         | FilterProp::Targets { filter } => target_filter_contains_chosen_x_ref(filter),
         FilterProp::SharesQuality { reference, .. } => reference
             .as_deref()
@@ -13421,6 +13482,17 @@ fn assign_targets_recursive(
         return Ok(());
     }
 
+    if per_player_target_fanout_population(ability).is_some() {
+        let slots = fanout_slots(state, ability)?;
+        let remaining = &targets[*next_target..];
+        let group = &remaining[..slots.len().min(remaining.len())];
+        // Bulk selection is a positional prefix, with no interior declines.
+        validate_selected_targets_for_ability(state, ability, &slots, group, &[])?;
+        store_target_group(ability, group.to_vec());
+        *next_target += group.len();
+        return assign_sub_chain_targets(state, ability, targets, next_target);
+    }
+
     if let Effect::MoveCounters {
         source,
         target,
@@ -13854,6 +13926,22 @@ fn assign_selected_slots_recursive(
     if ability.reads_chosen_group.is_some() {
         assign_sub_chain_selected_slots(state, ability, selected_slots, next_slot, announced)?;
         return Ok(());
+    }
+
+    if per_player_target_fanout_population(ability).is_some() {
+        let end = *next_slot + fanout_slots(state, ability)?.len();
+        let group = selected_slots
+            .get(*next_slot..end)
+            .ok_or_else(announced_partition_mismatch)?;
+        store_target_group(ability, group.iter().flatten().cloned().collect());
+        *next_slot = end;
+        return assign_sub_chain_selected_slots(
+            state,
+            ability,
+            selected_slots,
+            next_slot,
+            announced,
+        );
     }
 
     if let Effect::MoveCounters {
@@ -18626,6 +18714,273 @@ mod tests {
         assert!(node_has_stack_target_declaration(&explicit));
         assert_eq!(build_target_slots(state, &explicit).unwrap().len(), 1);
         assert_eq!(minimum_targets_in_chain(state, &explicit), 1);
+    }
+
+    /// CR 601.2c + CR 700.2c: every chosen mode's targets are announced, also
+    /// behind a mode that leaves a choice for its resolution. The expected
+    /// targets are written out from the card texts, one per printed "target".
+    #[test]
+    fn modal_announcement_walkers_agree_past_a_deferring_mode() {
+        const WITHERBLOOM_COMMAND: &str = "Choose two —\n\
+            • Target player mills three cards, then you return a land card from your graveyard to your hand.\n\
+            • Destroy target noncreature, nonland permanent with mana value 2 or less.\n\
+            • Target creature gets -3/-1 until end of turn.\n\
+            • Target opponent loses 2 life and you gain 2 life.";
+        const PERFECT_INTIMIDATION: &str = "Choose one or both —\n\
+            • Target opponent exiles two cards from their hand.\n\
+            • Remove all counters from target creature.";
+        const OBSCURA_CONFLUENCE: &str = "Choose three. You may choose the same mode more than once.\n\
+            • Until end of turn, target creature loses all abilities and has base power and toughness 1/1.\n\
+            • Target creature connives. (Draw a card, then discard a card. If you discarded a nonland card, put a +1/+1 counter on that creature.)\n\
+            • Target player returns a creature card from their graveyard to their hand.";
+        const SCOUR_FOR_SCRAP: &str = "Choose one or both —\n\
+            • Search your library for an artifact card, reveal it, put it into your hand, then shuffle.\n\
+            • Return target artifact card from your graveyard to your hand.";
+        const COSMIUM_CONFLUENCE: &str = "Choose three. You may choose the same mode more than once.\n\
+            • Search your library for a Cave card, put it onto the battlefield tapped, then shuffle.\n\
+            • Put three +1/+1 counters on a Cave you control. It becomes a 0/0 Elemental creature with haste. It's still a land.\n\
+            • Destroy target enchantment.";
+        const TITAN_OF_INDUSTRY: &str = "Reach, trample\n\
+            When this creature enters, choose two —\n\
+            • Destroy target artifact or enchantment.\n\
+            • Target player gains 5 life.\n\
+            • Create a 4/4 green Rhino Warrior creature token.\n\
+            • Put a shield counter on a creature you control.";
+
+        let mut scenario = GameScenario::new();
+        let baloth = scenario.add_creature(P1, "Rumbling Baloth", 4, 4).id();
+        let mind_stone = scenario
+            .add_artifact_from_oracle(
+                P1,
+                "Mind Stone",
+                "{T}: Add {C}.\n{1}, {T}, Sacrifice this artifact: Draw a card.",
+            )
+            .with_mana_cost(crate::types::mana::ManaCost::generic(2))
+            .id();
+        let anthem = scenario
+            .add_enchantment_from_oracle(P1, "Glorious Anthem", "Creatures you control get +1/+1.")
+            .with_mana_cost(crate::types::mana::ManaCost::generic(3))
+            .id();
+        let relic = scenario
+            .add_artifact_to_graveyard(P0, "Darksteel Relic")
+            .id();
+        let runner = scenario.build();
+        let state = runner.state();
+        let player = TargetRef::Player;
+        let object = TargetRef::Object;
+
+        // Everything each kind of printed target may legally choose here.
+        let players = [player(P0), player(P1)];
+        let opponents = [player(P1)];
+        let creatures = [object(baloth)];
+        let cheap_noncreatures = [object(mind_stone)];
+        let enchantments = [object(anthem)];
+        let artifacts_or_enchantments = [object(mind_stone), object(anthem)];
+        let graveyard_artifacts = [object(relic)];
+
+        // Chosen modes, then each announced target with its mode's position and
+        // all of that slot's legal targets.
+        type Selection<'a> = (Vec<usize>, Vec<(usize, TargetRef, &'a [TargetRef])>);
+        let cards: [(&str, &str, &str, Vec<Selection>); 6] = [
+            (
+                "Witherbloom Command",
+                "Sorcery",
+                WITHERBLOOM_COMMAND,
+                vec![
+                    (
+                        vec![0, 1],
+                        vec![
+                            (0, player(P0), &players),
+                            (1, object(mind_stone), &cheap_noncreatures),
+                        ],
+                    ),
+                    (
+                        vec![0, 2],
+                        vec![(0, player(P1), &players), (1, object(baloth), &creatures)],
+                    ),
+                    (
+                        vec![0, 3],
+                        vec![(0, player(P0), &players), (1, player(P1), &opponents)],
+                    ),
+                ],
+            ),
+            (
+                "Perfect Intimidation",
+                "Sorcery",
+                PERFECT_INTIMIDATION,
+                vec![(
+                    vec![0, 1],
+                    vec![(0, player(P1), &opponents), (1, object(baloth), &creatures)],
+                )],
+            ),
+            (
+                "Obscura Confluence",
+                "Instant",
+                OBSCURA_CONFLUENCE,
+                vec![
+                    (
+                        vec![0, 2, 2],
+                        vec![
+                            (0, object(baloth), &creatures),
+                            (1, player(P0), &players),
+                            (2, player(P1), &players),
+                        ],
+                    ),
+                    (
+                        vec![2, 2, 2],
+                        vec![
+                            (0, player(P1), &players),
+                            (1, player(P0), &players),
+                            (2, player(P1), &players),
+                        ],
+                    ),
+                ],
+            ),
+            (
+                "Scour for Scrap",
+                "Instant",
+                SCOUR_FOR_SCRAP,
+                vec![(vec![0, 1], vec![(1, object(relic), &graveyard_artifacts)])],
+            ),
+            (
+                "Cosmium Confluence",
+                "Sorcery",
+                COSMIUM_CONFLUENCE,
+                vec![
+                    (vec![0, 1, 2], vec![(2, object(anthem), &enchantments)]),
+                    (vec![1, 1, 2], vec![(2, object(anthem), &enchantments)]),
+                    // Negative sibling: neither mode has a target.
+                    (vec![0, 1, 1], vec![]),
+                ],
+            ),
+            // Outside the class: the last selected mode chooses a creature on
+            // resolution, and no mode follows it.
+            (
+                "Titan of Industry",
+                "Creature",
+                TITAN_OF_INDUSTRY,
+                vec![(
+                    vec![0, 3],
+                    vec![(0, object(anthem), &artifacts_or_enchantments)],
+                )],
+            ),
+        ];
+
+        for (name, card_type, oracle, selections) in cards {
+            let parsed =
+                crate::parser::parse_oracle_text(oracle, name, &[], &[card_type.into()], &[]);
+            let (modes, modal) = match parsed.modal.as_ref() {
+                Some(modal) => (&parsed.abilities, modal),
+                None => parsed
+                    .triggers
+                    .iter()
+                    .filter_map(|trigger| trigger.execute.as_deref())
+                    .find_map(|execute| Some((&execute.mode_abilities, execute.modal.as_ref()?)))
+                    .expect("a modal spell or a modal trigger"),
+            };
+            for (chosen, expected) in selections {
+                let context = format!("{name} modes {chosen:?}");
+                let targets: Vec<TargetRef> = expected
+                    .iter()
+                    .map(|(_, target, _)| target.clone())
+                    .collect();
+                let held_by_mode: Vec<(usize, TargetRef)> = expected
+                    .iter()
+                    .map(|(ordinal, target, _)| (*ordinal, target.clone()))
+                    .collect();
+                let root = build_chained_resolved(modes, &chosen, ObjectId(99), P0).unwrap();
+
+                let (slots, labels) = build_target_slots_labelled(
+                    state,
+                    modes,
+                    &chosen,
+                    &modal.mode_descriptions,
+                    ObjectId(99),
+                    P0,
+                    &SpellContext::default(),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    slots
+                        .iter()
+                        .map(|slot| slot.legal_targets.as_slice())
+                        .collect::<Vec<_>>(),
+                    expected
+                        .iter()
+                        .map(|(_, _, legal)| *legal)
+                        .collect::<Vec<_>>(),
+                    "{context}"
+                );
+                assert_eq!(
+                    labels,
+                    expected
+                        .iter()
+                        .map(|(ordinal, _, _)| Some(
+                            modal.mode_descriptions[chosen[*ordinal]].clone()
+                        ))
+                        .collect::<Vec<_>>(),
+                    "{context}"
+                );
+                let combined = build_target_slots(state, &root).unwrap();
+                assert_eq!(slots, combined, "{context}");
+                assert_eq!(
+                    target_slot_specs(state, &root).len(),
+                    expected.len(),
+                    "{context}"
+                );
+                assert_eq!(
+                    minimum_targets_in_chain(state, &root),
+                    expected.len(),
+                    "{context}"
+                );
+                assert_eq!(
+                    chain_has_target_sink(&root),
+                    !expected.is_empty(),
+                    "{context}"
+                );
+                assert_eq!(
+                    find_first_target_filter_in_chain(&root).is_some(),
+                    !expected.is_empty(),
+                    "{context}"
+                );
+
+                let mut flat = root.clone();
+                assign_targets_in_chain(state, &mut flat, &targets).unwrap();
+                let mut slotted = root;
+                assign_selected_slots_in_chain(
+                    state,
+                    &mut slotted,
+                    &targets.iter().cloned().map(Some).collect::<Vec<_>>(),
+                )
+                .unwrap();
+                for ability in [&flat, &slotted] {
+                    // Every node's targets, by the mode it belongs to.
+                    let mut held = Vec::new();
+                    let mut ordinal = None;
+                    let mut next = Some(ability);
+                    while let Some(node) = next {
+                        ordinal = node.modal_instruction_ordinal.or(ordinal);
+                        held.extend(
+                            node.targets
+                                .iter()
+                                .map(|target| (ordinal.unwrap(), target.clone())),
+                        );
+                        next = node.sub_ability.as_deref();
+                    }
+                    assert_eq!(held, held_by_mode, "{context}");
+
+                    let retargets: Vec<_> = chain_retarget_slots(ability)
+                        .into_iter()
+                        .map(|binding| {
+                            let node = node_at(ability, &binding.address.path).unwrap();
+                            (node.modal_instruction_ordinal.unwrap(), binding.current)
+                        })
+                        .collect();
+                    assert_eq!(retargets, held_by_mode, "{context}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -29259,6 +29614,80 @@ mod tests {
             ],
             "per-opponent fanout strips player partition refs from the division"
         );
+    }
+
+    // CR 601.2c + CR 115.10a: the trailing player is a target, the seats are not.
+    // Mega Flare is the nearest printed card: a per-opponent choice below another
+    // instruction. Its own damage declares no further target, so damage to a target
+    // player is added here to show where the group ends.
+    #[test]
+    fn nested_fanout_assignment_preserves_the_next_declaration() {
+        let mut state = GameState::new(FormatConfig::standard(), 3, 42);
+        let [a, b] = [1u8, 2].map(|i| {
+            TargetRef::Object(create_creature(
+                &mut state,
+                PlayerId(i),
+                CardId(u64::from(i)),
+                "Creature",
+            ))
+        });
+        let [first, second, tail] = [1, 2, 0].map(|i| TargetRef::Player(PlayerId(i)));
+        let node = |effect| ResolvedAbility::new(effect, vec![], ObjectId(900), PlayerId(0));
+        let group = repeated_per_opponent_object_choice(
+            TargetFilter::Typed(TypedFilter::creature().controller(ControllerRef::You)),
+            TargetChoiceTiming::Stack,
+        );
+        let root = node(Effect::NoOp).sub_ability(group.sub_ability(node(Effect::DealDamage {
+            target: TargetFilter::Player,
+            amount: QuantityExpr::Fixed { value: 1 },
+            damage_source: None,
+            excess: None,
+        })));
+        let slots = build_target_slots(&state, &root).unwrap();
+        assert_eq!(slots.len(), 5);
+        let full = [
+            first.clone(),
+            a.clone(),
+            second.clone(),
+            b.clone(),
+            tail.clone(),
+        ];
+        let mut bulk = root.clone();
+        assign_targets_in_chain(&state, &mut bulk, &full).unwrap();
+        assert_eq!(bulk.sub_ability.as_ref().unwrap().targets, full[..4]);
+        assert_eq!(
+            declared_targets_in_chain(&bulk),
+            [a, b.clone(), tail.clone()]
+        );
+        let mut sparse = root.clone();
+        let picks = [
+            Some(first.clone()),
+            None,
+            Some(second.clone()),
+            Some(b.clone()),
+            Some(tail.clone()),
+        ];
+        assign_selected_slots_in_chain(&state, &mut sparse, &picks).unwrap();
+        let group = sparse.sub_ability.as_ref().unwrap();
+        assert_eq!(group.targets, [first, second, b.clone()]);
+        assert_eq!(
+            group.sub_ability.as_ref().unwrap().targets,
+            std::slice::from_ref(&tail)
+        );
+        assert_eq!(declared_targets_in_chain(&sparse), [b, tail]);
+        let mut completion = root.clone();
+        assign_target_completion_in_chain(&state, &mut completion, &picks).unwrap();
+        assert_eq!(
+            declared_targets_in_chain(&completion),
+            declared_targets_in_chain(&sparse)
+        );
+
+        let mut prefix = root;
+        prefix.sub_ability.as_mut().unwrap().sub_ability = None;
+        let compact = picks[..4].iter().flatten().cloned().collect::<Vec<_>>();
+        assert!(assign_targets_in_chain(&state, &mut prefix.clone(), &compact).is_err());
+        assign_targets_in_chain(&state, &mut prefix, &full[..3]).unwrap();
+        assert_eq!(declared_targets_in_chain(&prefix), full[1..2]);
     }
 
     #[test]

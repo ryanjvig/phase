@@ -24,15 +24,16 @@ use crate::types::ability::{
     AbilityCondition, AbilityDefinition, AbilityKind, AbilityProvenance, AbilityTag,
     CharacteristicSetRef, ChoiceType, Comparator, ContinuousModification, Effect, EffectKind,
     PlayerScope, QuantityExpr, QuantityRef, ResolvedAbility, TargetFilter, TargetRef,
+    VoteVisibility,
 };
 use crate::types::actions::GameAction;
 use crate::types::events::{
     CoinFlipReading, EventObjectSnapshot, GameEvent, StackResolutionOutcome,
 };
 use crate::types::game_state::{
-    ActionResult, CardIdentityRules, CastOfferKind, CopiedCardData, GameState,
-    PendingCounterPostAction, PriorityPassingMode, SolvedTriggerRules, StoredFaceCleanupRules,
-    WaitingFor,
+    ActionResult, AuctionRound, CardIdentityRules, CastOfferKind, CopiedCardData, GameState,
+    PendingCounterPostAction, PriorityPassingMode, SharedDrawCountRules, SolvedTriggerRules,
+    StackEntryKind, StoredFaceCleanupRules, VoteRoundState, WaitingFor,
 };
 use crate::types::identifiers::{CardId, ObjectId, ObjectIncarnationRef, LEGACY_INCARNATION};
 use crate::types::keywords::Keyword;
@@ -44,8 +45,8 @@ use crate::types::replay::{
     CARD_IDENTITY_FORMAT_VERSION, CHOSEN_NUMBER_COUNT_FORMAT_VERSION,
     COMBAT_DAMAGE_WINDOW_FORMAT_VERSION, COPIED_CARD_DATA_FORMAT_VERSION,
     EQUIP_NUMBERING_FORMAT_VERSION, EXACT_TEAM_DEAL_VERSION, EXILE_CARD_COPY_FORMAT_VERSION,
-    EXPLORE_COMPLETION_FORMAT_VERSION, FACE_ONLY_COIN_FORMAT_VERSION,
-    OWNED_PRIORITY_PASS_FORMAT_VERSION, REPLAY_FORMAT_VERSION,
+    EXPLORE_COMPLETION_FORMAT_VERSION, FACE_ONLY_COIN_FORMAT_VERSION, LIFE_AUCTION_FORMAT_VERSION,
+    OWNED_PRIORITY_PASS_FORMAT_VERSION, PLAYER_VOTE_FORMAT_VERSION, REPLAY_FORMAT_VERSION,
     RESOLUTION_LOSS_TIMING_FORMAT_VERSION, SIMULTANEOUS_FLIP_FORMAT_VERSION,
     SOLVED_TRIGGER_FORMAT_VERSION, STACK_EXIT_EXILE_FORMAT_VERSION,
     STICKER_SELECTION_FORMAT_VERSION, STORED_FACE_CLEANUP_FORMAT_VERSION,
@@ -166,6 +167,9 @@ fn reconstruct_initial_state_for_version(
     }
     if format_version < SOLVED_TRIGGER_FORMAT_VERSION {
         state.solved_trigger_rules = SolvedTriggerRules::AlsoWhileUnsolved;
+    }
+    if format_version < PLAYER_VOTE_FORMAT_VERSION {
+        state.shared_draw_count_rules = SharedDrawCountRules::ReadAsEachPlayerDraws;
     }
     if format_version < EXACT_TEAM_DEAL_VERSION {
         if let crate::types::format::FormatTopology::FixedTeams { .. } =
@@ -456,19 +460,30 @@ impl ReplayPlayer {
             let answers_counted_number = answers_a_counted_number(&state, &recorded.action);
             let choice_in_surviving_work_before =
                 concedes_inside_surviving_work(&state, &recorded.action);
-            let targetless_rerun = TargetlessRerun::capture(self.log.format_version, &state);
+            let mut targetless_reruns = TargetlessRerun::capture(self.log.format_version, &state);
             let divides_during_resolution = state
                 .resolving_stack_entry
                 .as_ref()
                 .filter(|_| divides_among_cast_targets(&state))
                 .map(|entry| entry.id);
             let copies_to_cast_before = concedes_with_card_copies_to_cast(&state, &recorded.action);
+            let exact_choice_before = concedes_at_an_exact_card_choice(&state, &recorded.action);
+            let vote_before = open_vote(&state);
             let stack_exit_before = StackExitReplayStep::capture(self.log.format_version, &state);
-            let applied =
-                apply_recorded(&mut state, recorded).map_err(|e| ReplayError::Desync {
+            let replay_action = |before: &mut GameState| {
+                apply_recorded(before, recorded)
+                    .ok()
+                    .map(|result| result.events)
+            };
+            let applied = apply_recorded(&mut state, recorded).map_err(|e| {
+                let refusal = targetless_reruns
+                    .iter_mut()
+                    .find_map(|rerun| rerun.refuse_failed_step(recorded.seq, replay_action));
+                refusal.unwrap_or_else(|| ReplayError::Desync {
                     index: recorded.seq,
                     message: e.to_string(),
-                })?;
+                })
+            })?;
             // Earlier recordings dropped these decks at restart, which also
             // changed the starting object IDs and RNG position for that game.
             if recorded_without_supplementary_restart
@@ -486,6 +501,10 @@ impl ReplayPlayer {
                 });
             }
             reject_legacy_unrevealed_sheets(self.log.format_version, &state, recorded.seq)?;
+            reject_incompatible_draw_order(self.log.format_version, &state, recorded.seq)?;
+            if open_vote(&state) != vote_before {
+                reject_incompatible_vote_prompt(self.log.format_version, &state, recorded.seq)?;
+            }
             reject_pre_exile_card_copy_recording(
                 self.log.format_version,
                 &applied.events,
@@ -504,10 +523,14 @@ impl ReplayPlayer {
                 &state,
                 recorded.seq,
             )?;
-            if let Some(rerun) = targetless_rerun {
-                rerun.reject_changed_step(&state, recorded.seq, |before| {
-                    Some(apply_recorded(before, recorded).ok()?.events)
-                })?;
+            reject_pre_departed_exact_choice(
+                self.log.format_version,
+                exact_choice_before,
+                &state,
+                recorded.seq,
+            )?;
+            for rerun in targetless_reruns {
+                rerun.reject_changed_step(&state, recorded.seq, replay_action)?;
             }
             reject_pre_window_combat_recording(
                 self.log.format_version,
@@ -562,6 +585,7 @@ impl ReplayPlayer {
                 &state,
                 recorded.seq,
             )?;
+            reject_pre_life_auction_recording(self.log.format_version, &state, recorded.seq)?;
             reject_pre_stack_exit_exile_recording(
                 stack_exit_before,
                 &state,
@@ -593,14 +617,27 @@ impl ReplayPlayer {
                 }
                 let boundary_before = ExploreStepContext::capture(self.log.format_version, &state);
                 let flips_before = FlipStepContext::capture(&state);
-                let targetless_rerun = TargetlessRerun::capture(self.log.format_version, &state);
+                let mut targetless_reruns =
+                    TargetlessRerun::capture(self.log.format_version, &state);
                 let stack_exit_before =
                     StackExitReplayStep::capture(self.log.format_version, &state);
+                let replay_boundary = |before: &mut GameState| {
+                    resolve_all_ready_prefix(before, boundary.requester)
+                        .ok()
+                        .map(|prefix| prefix.events)
+                };
                 let fast_forward = resolve_all_ready_prefix(&mut state, boundary.requester)
-                    .map_err(|error| ReplayError::Desync {
-                        index: recorded.seq,
-                        message: format!("Resolve All boundary is not reproducible: {error}"),
+                    .map_err(|error| {
+                        let refusal = targetless_reruns.iter_mut().find_map(|rerun| {
+                            rerun.refuse_failed_step(recorded.seq, replay_boundary)
+                        });
+                        refusal.unwrap_or_else(|| ReplayError::Desync {
+                            index: recorded.seq,
+                            message: format!("Resolve All boundary is not reproducible: {error}"),
+                        })
                     })?;
+                reject_incompatible_vote_prompt(self.log.format_version, &state, recorded.seq)?;
+                reject_incompatible_draw_order(self.log.format_version, &state, recorded.seq)?;
                 reject_pre_exile_card_copy_recording(
                     self.log.format_version,
                     &fast_forward.events,
@@ -624,11 +661,8 @@ impl ReplayPlayer {
                     &fast_forward.events,
                     recorded.seq,
                 )?;
-                if let Some(rerun) = targetless_rerun {
-                    rerun.reject_changed_step(&state, recorded.seq, |before| {
-                        let prefix = resolve_all_ready_prefix(before, boundary.requester).ok()?;
-                        Some(prefix.events)
-                    })?;
+                for rerun in targetless_reruns {
+                    rerun.reject_changed_step(&state, recorded.seq, replay_boundary)?;
                 }
                 reject_pre_surviving_work_departure(
                     self.log.format_version,
@@ -641,6 +675,7 @@ impl ReplayPlayer {
                     &state,
                     recorded.seq,
                 )?;
+                reject_pre_life_auction_recording(self.log.format_version, &state, recorded.seq)?;
                 reject_pre_stack_exit_exile_recording(
                     stack_exit_before,
                     &state,
@@ -669,6 +704,137 @@ fn apply_recorded(
             apply_verified_ai_priority_pass(state, recorded.actor, &contract, action)
         }
     }
+}
+
+/// The spell or ability whose vote is open. A step can end one vote and open the next, when
+/// the players pass automatically in between.
+fn open_vote(state: &GameState) -> Option<ObjectId> {
+    let source_id = match &state.waiting_for {
+        WaitingFor::VoteChoice { source_id, .. } => *source_id,
+        WaitingFor::ChooseFromZoneOpponentChooser {
+            suspended_vote: Some(round),
+            ..
+        } => round.source_id,
+        _ => return None,
+    };
+    let resolving = state.resolving_stack_entry.as_ref();
+    Some(resolving.map_or(source_id, |entry| entry.id))
+}
+
+/// CR 608.2h: earlier formats read each count as that player drew. The counts are
+/// now settled first, so stop as soon as such draws are parked: a player who
+/// leaves before the prompt can make it unnecessary.
+fn reject_incompatible_draw_order(
+    version: Option<u32>,
+    state: &GameState,
+    index: u32,
+) -> Result<(), ReplayError> {
+    if version.is_some_and(|v| v < PLAYER_VOTE_FORMAT_VERSION)
+        && state
+            .resolution_stack
+            .ability_continuations()
+            .any(|pending| has_unordered_team_draws(&pending.chain))
+    {
+        return Err(ReplayError::Desync {
+            index,
+            message: format!("recording predates replay format version {PLAYER_VOTE_FORMAT_VERSION}: teammates now choose their draw order"),
+        });
+    }
+    Ok(())
+}
+
+fn has_unordered_team_draws(leg: &ResolvedAbility) -> bool {
+    (matches!(leg.effect, Effect::Draw { .. }) && !leg.context.pending_team_seats.is_empty())
+        || leg
+            .child_links()
+            .any(|(_, next)| has_unordered_team_draws(next))
+}
+
+/// Earlier formats lacked player votes and started secret votes with the
+/// controller, going around the table by seat. Stop if APNAP order (CR 101.4, by team
+/// under CR 805.6) asks the players in another order, or if any team now chooses the order
+/// of its members. Read as the vote opens: its order is settled then, also if the spell's
+/// controller changes before the first ballot.
+fn reject_incompatible_vote_prompt(
+    version: Option<u32>,
+    state: &GameState,
+    index: u32,
+) -> Result<(), ReplayError> {
+    if version.is_none_or(|v| v >= PLAYER_VOTE_FORMAT_VERSION) {
+        return Ok(());
+    }
+    let Some(round) = VoteRoundState::from_waiting_for(state.waiting_for.clone()) else {
+        return Ok(());
+    };
+    let reason = if round.player_filter.is_some() {
+        "player vote"
+    } else if round.visibility == VoteVisibility::Secret && round.has_team_order(state) {
+        "teammates now choose their secret voting order"
+    } else if round.visibility == VoteVisibility::Secret
+        && players::apnap_order(state)
+            != crate::game::effects::vote::apnap_order_from(state, round.controller)
+    {
+        "players now vote secretly in APNAP order instead of from the controller"
+    } else {
+        return Ok(());
+    };
+    Err(ReplayError::Desync {
+        index,
+        message: format!(
+            "recording predates replay format version {PLAYER_VOTE_FORMAT_VERSION}: {reason}"
+        ),
+    })
+}
+
+/// CR 800.4a: whether `action` is the concession of a player who is choosing an exact number of
+/// cards to move that all leave with them, so nothing is moved. The choice before the game
+/// begins has its own rule (`reject_pre_expiry_begin_game_concession`).
+fn concedes_at_an_exact_card_choice(state: &GameState, action: &GameAction) -> bool {
+    let (
+        GameAction::Concede { player_id },
+        WaitingFor::EffectZoneChoice {
+            player,
+            cards,
+            up_to: false,
+            effect_kind: EffectKind::ChangeZone,
+            is_cost_payment: false,
+            ..
+        },
+    ) = (action, &state.waiting_for)
+    else {
+        return false;
+    };
+    let leaving: HashSet<PlayerId> = living_loss_departure_seats(state, *player_id).collect();
+    leaving.contains(player)
+        && !state.resolving_begin_game_abilities
+        && cards
+            .iter()
+            .filter_map(|card| state.objects.get(card))
+            .all(|card| leaving.contains(&card.owner))
+}
+
+/// CR 800.4a + CR 117.2e: formats before `PLAYER_VOTE_FORMAT_VERSION` gave a player priority
+/// after such a concession. The current engine goes on with the instruction, so the concession
+/// is refused unless it ends the game.
+fn reject_pre_departed_exact_choice(
+    version: Option<u32>,
+    exact_choice_before: bool,
+    after: &GameState,
+    index: u32,
+) -> Result<(), ReplayError> {
+    if version.is_some_and(|version| version < PLAYER_VOTE_FORMAT_VERSION)
+        && exact_choice_before
+        && after.game_end.is_none()
+    {
+        return Err(ReplayError::Desync {
+            index,
+            message: format!(
+                "recording predates replay format version {PLAYER_VOTE_FORMAT_VERSION}: a player \
+                 left while choosing cards to move, and the resolution now goes on (CR 800.4a)"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// CR 707.12: a recording made before `EXILE_CARD_COPY_FORMAT_VERSION` put the copy of an
@@ -823,50 +989,82 @@ fn checks_exact_target_life(condition: Option<&AbilityCondition>) -> bool {
     )
 }
 
+/// Whether a spell ability has the target that a change gave it.
+type MatchesSpell = fn(&AbilityDefinition) -> bool;
+
 /// CR 601.2 + CR 601.2c + CR 608.2g: finds the step in which an older recording and the
 /// current engine part over such a spell. The older engine cast it without a target. The
 /// current engine asks for the target, chooses the only legal one itself, or can't cast the
 /// spell: an effect then casts nothing (Sunforger), an offer is left out (Memory Plunder),
 /// or auto-pass passes for a player whose only play it was. Much of that does not show in the
-/// step itself, so the step runs once more from the state before it, with the spells as the
-/// older engine cast them: without a target.
+/// step itself, so rerun it separately for each target change the recording predates.
+/// A face-down card keeps its printed abilities in `back_face` until it turns up or leaves
+/// the battlefield (CR 708.8 + CR 708.9), so the rerun must change that copy too.
 struct TargetlessRerun {
     before: GameState,
     spells: HashSet<CardId>,
+    /// The first format version with this change.
+    since: u32,
 }
 
 impl TargetlessRerun {
-    /// `None` for a current recording, and for a game without such a spell.
-    fn capture(format_version: Option<u32>, state: &GameState) -> Option<Self> {
-        if format_version.is_none_or(|version| version >= TARGET_LIFE_CHECK_FORMAT_VERSION) {
-            return None;
-        }
-        let checks =
-            |ability: &AbilityDefinition| checks_exact_target_life(ability.condition.as_ref());
-        let found: Vec<(ObjectId, CardId)> = state
-            .objects
-            .iter()
-            .filter(|(_, object)| object.base_abilities.iter().any(checks))
-            .map(|(id, object)| (*id, object.card_id))
-            .collect();
-        if found.is_empty() {
-            return None;
-        }
-        let mut before = state.clone();
-        for (id, _) in &found {
-            let object = before.objects.get_mut(id)?;
-            for abilities in [&mut object.base_abilities, &mut object.abilities] {
-                for ability in Arc::make_mut(abilities).iter_mut().filter(|a| checks(a)) {
-                    // Only whether the spell is cast is read, not what it does.
-                    ability.condition = None;
-                    *ability.effect = Effect::NoOp;
-                }
+    /// One rerun for each change that the recording predates and that a spell in the game has.
+    fn capture(format_version: Option<u32>, state: &GameState) -> Vec<Self> {
+        let changes: [(u32, MatchesSpell); 2] = [
+            (TARGET_LIFE_CHECK_FORMAT_VERSION, |ability| {
+                checks_exact_target_life(ability.condition.as_ref())
+            }),
+            (LIFE_AUCTION_FORMAT_VERSION, |ability| {
+                matches!(*ability.effect, Effect::TargetOnly { .. })
+                    && ability_effects(ability)
+                        .any(|effect| matches!(effect, Effect::BidLife { .. }))
+            }),
+        ];
+        changes
+            .into_iter()
+            .filter(|(since, _)| format_version.is_some_and(|version| version < *since))
+            .filter_map(|(since, matches_spell)| Self::for_change(state, since, matches_spell))
+            .collect()
+    }
+
+    fn for_change(state: &GameState, since: u32, matches_spell: MatchesSpell) -> Option<Self> {
+        let affected = |ability: &AbilityDefinition| {
+            ability.kind == AbilityKind::Spell && matches_spell(ability)
+        };
+        let mut rerun = None;
+        for (id, object) in &state.objects {
+            let stored = object.back_face.iter().flat_map(|face| &face.abilities);
+            if !object.base_abilities.iter().chain(stored).any(affected) {
+                continue;
+            }
+            let comparison = rerun.get_or_insert_with(|| Self {
+                before: state.clone(),
+                spells: HashSet::new(),
+                since,
+            });
+            comparison.spells.insert(object.card_id);
+            let object = comparison
+                .before
+                .objects
+                .get_mut(id)
+                .expect("cloned object");
+            let stored = object
+                .back_face
+                .iter_mut()
+                .flat_map(|face| &mut face.abilities);
+            for ability in Arc::make_mut(&mut object.base_abilities)
+                .iter_mut()
+                .chain(Arc::make_mut(&mut object.abilities).iter_mut())
+                .chain(stored)
+                .filter(|a| affected(a))
+            {
+                // Only whether the spell is cast is read, not what it does.
+                ability.condition = None;
+                *ability.effect = Effect::NoOp;
+                ability.sub_ability = None;
             }
         }
-        Some(Self {
-            before,
-            spells: found.into_iter().map(|(_, card_id)| card_id).collect(),
-        })
+        rerun
     }
 
     /// Where a step stops: the prompt with everything it offers, and what waits on the stack
@@ -882,6 +1080,23 @@ impl TargetlessRerun {
         (&state.waiting_for, state.turn_number, state.phase, stack)
     }
 
+    fn cast_affected_spell(&self, events: &[GameEvent]) -> bool {
+        events.iter().any(|event| {
+            matches!(event, GameEvent::SpellCast { card_id, .. } if self.spells.contains(card_id))
+        })
+    }
+
+    fn refusal(&self, index: u32) -> ReplayError {
+        ReplayError::Desync {
+            index,
+            message: format!(
+                "recording predates replay format version {}: a spell that has a target now \
+                 needed no target when it was recorded (CR 601.2c)",
+                self.since
+            ),
+        }
+    }
+
     /// Runs the step again and refuses the recording if that run fails, casts the spell, or
     /// stops elsewhere than `after`, the state the real step reached. A declined cascade and a
     /// cast that another rule prevents are the same in both runs, and replay.
@@ -891,24 +1106,29 @@ impl TargetlessRerun {
         index: u32,
         step: impl FnOnce(&mut GameState) -> Option<Vec<GameEvent>>,
     ) -> Result<(), ReplayError> {
-        let changed = step(&mut self.before).is_none_or(|events| {
-            let cast = events.iter().any(|event| match event {
-                GameEvent::SpellCast { card_id, .. } => self.spells.contains(card_id),
-                _ => false,
-            });
-            cast || Self::stop(&self.before) != Self::stop(after)
-        });
-        if changed {
-            return Err(ReplayError::Desync {
-                index,
-                message: format!(
-                    "recording predates replay format version {TARGET_LIFE_CHECK_FORMAT_VERSION}: \
-                     a spell that checks a target player's life total needed no target when it \
-                     was recorded (CR 601.2c)"
-                ),
-            });
+        let events = step(&mut self.before);
+        if events.is_none_or(|events| self.cast_affected_spell(&events))
+            || Self::stop(&self.before) != Self::stop(after)
+        {
+            return Err(self.refusal(index));
         }
         Ok(())
+    }
+
+    /// For a step the current engine refuses, as it does the cast of Illicit Auction without a
+    /// creature to target. `None` if the second run doesn't cast the spell, or begin to: the
+    /// step then failed for another reason.
+    fn refuse_failed_step(
+        &mut self,
+        index: u32,
+        step: impl FnOnce(&mut GameState) -> Option<Vec<GameEvent>>,
+    ) -> Option<ReplayError> {
+        let events = step(&mut self.before)?;
+        let begun = self.before.stack.iter().any(|entry| {
+            matches!(&entry.kind, StackEntryKind::Spell { card_id, .. }
+                if self.spells.contains(card_id))
+        });
+        (self.cast_affected_spell(&events) || begun).then(|| self.refusal(index))
     }
 }
 
@@ -1177,15 +1397,37 @@ fn reject_pre_resolution_loss_timing_choice(
     Ok(())
 }
 
+/// CR 608.2d: earlier recordings never asked for a bid or a substitute opener.
+fn reject_pre_life_auction_recording(
+    format_version: Option<u32>,
+    state: &GameState,
+    index: u32,
+) -> Result<(), ReplayError> {
+    if format_version.is_some_and(|version| version < LIFE_AUCTION_FORMAT_VERSION)
+        && AuctionRound::from_prompt(&state.waiting_for).is_some()
+    {
+        return Err(ReplayError::Desync {
+            index,
+            message: format!(
+                "recording predates replay format version {LIFE_AUCTION_FORMAT_VERSION}: \
+                 a life auction was skipped when this spell resolved (CR 608.2d)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn ability_effects(ability: &AbilityDefinition) -> impl Iterator<Item = &Effect> {
+    std::iter::successors(Some(ability), |node| node.sub_ability.as_deref())
+        .map(|node| node.effect.as_ref())
+}
+
 fn spell_effects(object: &GameObject) -> impl Iterator<Item = &Effect> {
     object
         .abilities
         .iter()
         .filter(|ability| ability.kind == AbilityKind::Spell)
-        .flat_map(|ability| {
-            std::iter::successors(Some(ability), |node| node.sub_ability.as_deref())
-                .map(|node| node.effect.as_ref())
-        })
+        .flat_map(ability_effects)
 }
 
 struct StackExitReplayStep {
@@ -2289,7 +2531,7 @@ mod tests {
         ManaSourceOutput, ManaSourcePenalty, ManaSourceSelection, ManaType, TapsForManaSelection,
     };
     use crate::types::match_config::{DeckCardCount, MatchConfig, MatchType};
-    use crate::types::phase::Phase;
+    use crate::types::phase::{Phase, TurnDirection};
     use crate::types::replay::RecordedResolveAll;
     use crate::types::zones::Zone;
 
@@ -4751,6 +4993,69 @@ mod tests {
         );
     }
 
+    fn auction_db() -> CardDatabase {
+        CardDatabase::from_mtgjson(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/life_auctions_atomic.json"),
+        )
+        .expect("the printed auction cards")
+    }
+
+    #[test]
+    fn an_opening_bid_is_refused_inside_a_resolve_all_boundary() {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..3 {
+            scenario.add_real_card(PlayerId(0), "Swamp", Zone::Battlefield, shared_card_db());
+        }
+        let reward =
+            scenario.add_real_card(PlayerId(0), "Pain's Reward", Zone::Hand, &auction_db());
+        let mut runner = scenario.build();
+        runner.cast(reward).commit();
+        let (initial, mut log) = resolve_all_with_a_boundary(&runner);
+        let mut current = player_from(&initial, log.clone());
+        let after = current.seek(1).expect("the current format replays");
+        assert!(matches!(
+            after.waiting_for,
+            WaitingFor::AuctionBid {
+                player: PlayerId(0),
+                high: None,
+                ..
+            }
+        ));
+
+        log.format_version = Some(LIFE_AUCTION_FORMAT_VERSION - 1);
+        assert_refused_at_version(&mut player_from(&initial, log), LIFE_AUCTION_FORMAT_VERSION);
+    }
+
+    #[test]
+    fn a_missing_auction_offer_is_refused_inside_a_resolve_all_boundary() {
+        let db = shared_card_db();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        for _ in 0..4 {
+            scenario.add_real_card(PlayerId(0), "Swamp", Zone::Battlefield, db);
+        }
+        let auction = scenario.add_real_card(
+            PlayerId(1),
+            "Illicit Auction",
+            Zone::Graveyard,
+            &auction_db(),
+        );
+        let plunder = scenario.add_real_card(PlayerId(0), "Memory Plunder", Zone::Hand, db);
+        let mut runner = scenario.build();
+        runner.cast(plunder).target_object(auction).commit();
+        let (initial, mut log) = resolve_all_with_a_boundary(&runner);
+        let mut current = player_from(&initial, log.clone());
+        let after = current.seek(1).expect("the current format replays");
+        assert!(after.stack.is_empty());
+        assert!(matches!(after.waiting_for, WaitingFor::Priority { .. }));
+        assert_eq!(after.objects[&auction].zone, Zone::Graveyard);
+
+        log.format_version = Some(LIFE_AUCTION_FORMAT_VERSION - 1);
+        assert_refused_at_version(&mut player_from(&initial, log), LIFE_AUCTION_FORMAT_VERSION);
+    }
+
     /// The copy of the state that a second run starts from has the stored-face rule of the
     /// recording.
     #[test]
@@ -4765,9 +5070,11 @@ mod tests {
             StoredFaceCleanupRules::EndsWithObject,
         ] {
             state.stored_face_cleanup_rules = rule;
-            let rerun =
-                TargetlessRerun::capture(Some(TARGET_LIFE_CHECK_FORMAT_VERSION - 1), &state)
-                    .expect("Second Rite is in the game");
+            let reruns =
+                TargetlessRerun::capture(Some(TARGET_LIFE_CHECK_FORMAT_VERSION - 1), &state);
+            let [rerun] = reruns.as_slice() else {
+                panic!("expected only the Second Rite rerun")
+            };
             assert_eq!(rerun.before.stored_face_cleanup_rules, rule);
         }
     }
@@ -4818,6 +5125,495 @@ mod tests {
         );
     }
 
+    #[test]
+    fn player_vote_is_a_replay_boundary_on_pass_and_resolve_all() {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let id = scenario.add_creature_to_hand_from_oracle(PlayerId(0), "Círdan the Shipwright", 3, 4, "Vigilance\nSecret council — Whenever Círdan enters or attacks, each player secretly votes for a player, then those votes are revealed. Each player draws a card for each vote they received. Each player who received no votes may put a permanent card from their hand onto the battlefield.").id();
+        let mut runner = scenario.build();
+        runner.cast(id).commit();
+        runner.pass_both_players();
+        for (initial, mut log) in vote_prompt_recordings(&runner) {
+            let mut current = player_from(&initial, log.clone());
+            assert!(matches!(
+                current.seek(1).unwrap().waiting_for,
+                WaitingFor::VoteChoice {
+                    player_filter: Some(_),
+                    ..
+                }
+            ));
+            log.format_version = Some(PLAYER_VOTE_FORMAT_VERSION - 1);
+            assert_refused_at_version(&mut player_from(&initial, log), PLAYER_VOTE_FORMAT_VERSION);
+        }
+    }
+
+    const LEYLINE: &str = "If this card is in your opening hand, you may begin the game with it on the battlefield.\nYou may cast spells as though they had flash.";
+    const TRUTH: &str = "Secret council — Each player secretly votes for truth or consequences, then those votes are revealed. You draw cards equal to the number of truth votes. Then choose an opponent at random. Truth or Consequences deals 3 damage to that player for each consequences vote.";
+
+    #[test]
+    fn legacy_secret_vote_replays_only_when_the_first_voter_is_unchanged() {
+        for caster in [PlayerId(0), PlayerId(1)] {
+            let mut scenario = GameScenario::new();
+            scenario.at_phase(Phase::PreCombatMain);
+            scenario.add_enchantment_from_oracle(caster, "Leyline of Anticipation", LEYLINE);
+            let spell = scenario
+                .add_spell_to_hand_from_oracle(caster, "Truth or Consequences", false, TRUTH)
+                .id();
+            let mut runner = scenario.build();
+            if caster == PlayerId(1) {
+                runner.act(GameAction::PassPriority).unwrap();
+            }
+            runner.cast(spell).commit();
+            for (initial, mut log) in vote_prompt_recordings(&runner) {
+                let mut current = player_from(&initial, log.clone());
+                let prompt = current.seek(1).unwrap();
+                assert!(matches!(
+                    &prompt.waiting_for,
+                    WaitingFor::VoteChoice {
+                        player: PlayerId(0),
+                        controller,
+                        visibility: VoteVisibility::Secret,
+                        player_filter: None,
+                        ballots,
+                        ..
+                    } if *controller == caster && ballots.is_empty()
+                ));
+                log.format_version = Some(PLAYER_VOTE_FORMAT_VERSION - 1);
+                let mut old = player_from(&initial, log);
+                if caster == PlayerId(0) {
+                    assert_eq!(old.seek(1).unwrap(), prompt);
+                } else {
+                    assert_refused_at_version(&mut old, PLAYER_VOTE_FORMAT_VERSION);
+                }
+            }
+        }
+    }
+
+    /// Show and Tell: P1 accepts, then leaves with two lands to choose from. In a duel that
+    /// ends the game, as it did when recorded.
+    #[test]
+    fn a_concession_at_an_exact_card_choice_is_refused_in_an_older_recording() {
+        let (chooser, bystander) = (PlayerId(1), PlayerId(2));
+        for (players, leaves, refused) in [
+            (3, chooser, true),
+            (3, bystander, false),
+            (2, chooser, false),
+        ] {
+            let mut scenario = GameScenario::new_n_player(players, 5);
+            scenario.at_phase(Phase::PreCombatMain);
+            for seat in (0..players).map(PlayerId) {
+                scenario.add_land_to_hand(seat, "Forest");
+                scenario.add_land_to_hand(seat, "Plains");
+            }
+            let spell = scenario.add_spell_to_hand_from_oracle(PlayerId(0), "Show and Tell", false, "Each player may put an artifact, creature, enchantment, or land card from their hand onto the battlefield.").id();
+            let mut runner = scenario.build();
+            runner.cast(spell).commit();
+            while matches!(runner.state().waiting_for, WaitingFor::Priority { .. }) {
+                runner.act(GameAction::PassPriority).unwrap();
+            }
+            for accept in [false, true] {
+                runner
+                    .act(GameAction::DecideOptionalEffect { accept })
+                    .unwrap();
+            }
+            assert!(matches!(
+                runner.state().waiting_for,
+                WaitingFor::EffectZoneChoice { player, up_to: false, .. } if player == chooser
+            ));
+            let concession = GameAction::Concede { player_id: leaves };
+            let (live, log) = record_steps(runner.state(), &[(leaves, concession)]);
+            assert_eq!(live.game_end.is_some(), players == 2);
+            let replayed = replay_at(runner.state(), &log, PLAYER_VOTE_FORMAT_VERSION);
+            assert_eq!(replayed.unwrap(), live);
+            let older = replay_at(runner.state(), &log, PLAYER_VOTE_FORMAT_VERSION - 1);
+            if refused {
+                assert!(matches!(
+                    live.waiting_for,
+                    WaitingFor::OptionalEffectChoice { player, .. } if player == bystander
+                ));
+                assert!(matches!(older, Err(ReplayError::Desync { index: 0, .. })));
+            } else {
+                assert_eq!(older.unwrap(), live);
+            }
+        }
+    }
+
+    fn last_team_pass(runner: &mut GameRunner) -> (GameState, ReplayLog) {
+        runner.pass_holding_team().unwrap();
+        // Leave only the representative's pass for the replay boundary.
+        let representative = runner.state().priority_player;
+        for teammate in players::teammates(runner.state(), representative) {
+            apply(runner.state_mut(), teammate, GameAction::PassPriority).unwrap();
+        }
+        record_steps(
+            runner.state(),
+            &[(representative, GameAction::PassPriority)],
+        )
+    }
+
+    #[test]
+    fn replay_settles_shared_draw_counts_from_version_25() {
+        use crate::game::scenario::{P0, P1};
+        use crate::types::game_state::{PersistedGameState, PersistedRestoreFinalization};
+        const TALES: &str = "Each player with fewer cards in hand than the player with the most cards in hand draws cards equal to the difference.\nForetell {1}{U} (During your turn, you may pay {2} and exile this card from your hand face down. Cast it on a later turn for its foretell cost.)";
+        const THIEF: &str = "Flash\nIf an opponent would draw a card except the first one they draw in each of their draw steps, instead that player skips that draw and you draw a card.";
+        for (version, expected) in [(24, 7), (25, 5)] {
+            let mut replay = load_at_version(&team_header(), version);
+            let mut s = GameScenario {
+                state: replay.checkpoints.remove(&0).unwrap(),
+            };
+            s.at_phase(Phase::PreCombatMain);
+            let p2 = PlayerId(2);
+            for (p, n) in [(P0, 1), (P1, 3), (p2, 2), (PlayerId(3), 3)] {
+                for _ in 0..n {
+                    s.add_land_to_hand(p, "Forest");
+                }
+                for _ in 0..10 {
+                    s.add_land_to_library_top(p, "Island");
+                }
+            }
+            s.add_creature_from_oracle(p2, "Notion Thief", 3, 1, THIEF);
+            let spell = s
+                .add_spell_to_hand_from_oracle(P0, "Tales of the Ancestors", false, TALES)
+                .id();
+            let mut r = s.build();
+            r.cast(spell).commit();
+            let (_, pass) = last_team_pass(&mut r);
+            replay.checkpoints.insert(0, r.state().clone());
+            replay.log.actions = pass.actions;
+            let end = replay.seek(1).unwrap();
+            assert!(end.stack.is_empty() && matches!(end.waiting_for, WaitingFor::Priority { .. }));
+            assert_eq!(end.players[2].hand.len(), expected);
+            let resumed = PersistedGameState::capture(end.clone())
+                .prepare_for_restore(PersistedRestoreFinalization::DeferUntilRehydrated)
+                .unwrap()
+                .finalize_after_rehydration(|_| Ok(()))
+                .unwrap();
+            assert_eq!(
+                resumed.shared_draw_count_rules,
+                SharedDrawCountRules::SettledFirst
+            );
+        }
+    }
+
+    #[test]
+    fn mog_draw_order_replay_stops_after_the_last_discard() {
+        use crate::game::scenario::{P0, P1};
+        const MOG: &str = "Lifelink\nDance — At the beginning of your end step, each player may discard a card. Each player who discarded a card this way draws a card. If a creature card was discarded this way, you create a 1/2 white Moogle creature token with lifelink. Then if a noncreature card was discarded this way, put a +1/+1 counter on each Moogle you control.";
+        let mut s = GameScenario::new_with_format(FormatConfig::two_headed_giant(), 4, 42);
+        s.at_phase(Phase::PostCombatMain);
+        s.add_creature_from_oracle(P0, "Mog, Moogle Warrior", 1, 2, MOG);
+        let cards = [P0, P1].map(|p| {
+            s.add_land_to_library_top(p, "Island");
+            s.add_land_to_hand(p, "Forest").id()
+        });
+        let mut r = s.build();
+        r.advance_to_end_step();
+        let (_, pass) = last_team_pass(&mut r);
+        for (initial, mut log) in [(r.state().clone(), pass), resolve_all_with_a_boundary(&r)] {
+            log.push_action(
+                P0,
+                GameAction::ChooseOption {
+                    choice: P0.0.to_string(),
+                },
+            );
+            for (p, card) in [P0, P1].into_iter().zip(cards) {
+                log.push_action(p, GameAction::SelectCards { cards: vec![card] });
+            }
+            for version in [24, 25] {
+                log.format_version = Some(version);
+                log.header = team_header();
+                let mut replay =
+                    ReplayPlayer::load(log.clone(), None, &ComboTable::default()).unwrap();
+                let mut checkpoint = initial.clone();
+                checkpoint.shared_draw_count_rules = replay.checkpoints[&0].shared_draw_count_rules;
+                replay.checkpoints.insert(0, checkpoint);
+                assert!(matches!(
+                    replay.seek(3).unwrap().waiting_for,
+                    WaitingFor::DiscardChoice { player: P1, .. }
+                ));
+                let end = replay.seek(4);
+                if version == 24 {
+                    assert!(matches!(end, Err(ReplayError::Desync { index: 3, .. })));
+                } else {
+                    assert!(matches!(
+                        end.unwrap().waiting_for,
+                        WaitingFor::NamedChoice {
+                            player: P0,
+                            purpose: Some(
+                                crate::types::game_state::NamedChoicePurpose::PerPlayerChoiceOrder
+                            ),
+                            ..
+                        }
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_draw_order_replay_stops_only_at_a_new_decision() {
+        use crate::types::mana::{parse_mtgjson_mana_cost, ManaColor};
+        const MERCY: &str = "Each player chooses a creature type. Destroy all creatures that aren't of a type chosen this way. They can't be regenerated.";
+        for (n, name, text) in [
+            (4, "Prosperity", "Each player draws X cards."),
+            (2, "Prosperity", "Each player draws X cards."),
+            (4, "Harsh Mercy", MERCY),
+        ] {
+            let p = PlayerId(0);
+            let format = if n == 4 {
+                FormatConfig::two_headed_giant()
+            } else {
+                FormatConfig::standard()
+            };
+            let mut s = GameScenario::new_with_format(format, n, 5);
+            s.at_phase(Phase::PreCombatMain);
+            for seat in (0..n).map(PlayerId) {
+                s.add_land_to_library_top(seat, "Island");
+            }
+            let mut spell = s.add_spell_to_hand_from_oracle(p, name, false, text);
+            let id = spell.id();
+            let mut r = if name == "Prosperity" {
+                spell.with_mana_cost(parse_mtgjson_mana_cost("{X}{U}"));
+                for _ in 0..2 {
+                    s.add_basic_land(p, ManaColor::Blue);
+                }
+                let mut r = s.build();
+                r.cast(id).x(1).commit();
+                r
+            } else {
+                let mut r = s.build();
+                r.cast(id).commit();
+                r
+            };
+            let (live, pass) = last_team_pass(&mut r);
+            if n == 4 {
+                assert!(matches!(
+                    live.waiting_for,
+                    WaitingFor::NamedChoice {
+                        purpose: Some(
+                            crate::types::game_state::NamedChoicePurpose::PerPlayerChoiceOrder
+                        ),
+                        ..
+                    }
+                ));
+            } else {
+                assert!(live.players.iter().all(|p| p.hand.len() == 1));
+            }
+            let boundary = resolve_all_with_a_boundary(&r);
+            if n == 4 && name == "Prosperity" {
+                let mut ready = boundary.0.clone();
+                let grant = &boundary.1.actions[0];
+                apply(&mut ready, grant.actor, grant.action.clone()).unwrap();
+                let result =
+                    resolve_all_ready_prefix(&mut ready, r.state().priority_player).unwrap();
+                assert_eq!(result.items_resolved, 0);
+                assert_eq!(result.waiting_for, live.waiting_for);
+                assert!(ready.players.iter().all(|p| p.hand.is_empty()));
+            }
+            for (initial, log) in [(r.state().clone(), pass), boundary] {
+                let current = replay_at(&initial, &log, PLAYER_VOTE_FORMAT_VERSION).unwrap();
+                assert_eq!(current.waiting_for, live.waiting_for);
+                let old = replay_at(&initial, &log, PLAYER_VOTE_FORMAT_VERSION - 1);
+                if n == 4 && name == "Prosperity" {
+                    assert!(
+                        matches!(old, Err(ReplayError::Desync { index: 0, message }) if message.contains("draw order"))
+                    );
+                } else {
+                    assert_eq!(old.unwrap().waiting_for, live.waiting_for);
+                }
+            }
+        }
+    }
+
+    // CR 121.6 + CR 608.2h: the archenemy's replacement comes before the heroes' prompt.
+    #[test]
+    fn legacy_draw_order_replay_stops_while_the_team_draws_are_parked() {
+        const IMP: &str = "Flying\nWhenever this creature deals combat damage to a creature, destroy that creature.\nDredge 5 (If you would draw a card, you may mill five cards instead. If you do, return this card from your graveyard to your hand.)";
+        let p = PlayerId(0);
+        let mut s = GameScenario::new_with_format(FormatConfig::archenemy(), 3, 5);
+        s.at_phase(Phase::PreCombatMain);
+        for seat in (0..3).map(PlayerId) {
+            for _ in 0..6 {
+                s.add_land_to_library_top(seat, "Island");
+            }
+        }
+        s.add_creature_to_graveyard(p, "Stinkweed Imp", 1, 2)
+            .from_oracle_text_with_keywords(&["Flying", "Dredge"], IMP);
+        let skeins = s
+            .add_spell_to_hand_from_oracle(p, "Vision Skeins", true, "Each player draws two cards.")
+            .id();
+        let mut r = s.build();
+        r.cast(skeins).commit();
+        let (live, log) = last_team_pass(&mut r);
+        assert!(matches!(
+            live.waiting_for,
+            WaitingFor::ReplacementChoice { player, .. } if player == p
+        ));
+        let replay = |version| replay_at(r.state(), &log, version);
+        assert_eq!(
+            replay(PLAYER_VOTE_FORMAT_VERSION).unwrap().waiting_for,
+            live.waiting_for
+        );
+        assert!(matches!(
+            replay(PLAYER_VOTE_FORMAT_VERSION - 1),
+            Err(ReplayError::Desync { index: 0, message }) if message.contains("draw order")
+        ));
+    }
+
+    #[test]
+    fn legacy_secret_vote_refuses_team_order_at_opening_on_pass_and_resolve_all() {
+        for (format, direction) in [
+            (FormatConfig::two_headed_giant(), TurnDirection::Normal),
+            (FormatConfig::two_headed_giant(), TurnDirection::Reversed),
+            (FormatConfig::archenemy(), TurnDirection::Normal),
+        ] {
+            let mut scenario = GameScenario::new_with_format(format, 4, 5);
+            scenario.at_phase(Phase::PreCombatMain);
+            let spell = scenario
+                .add_spell_to_hand_from_oracle(PlayerId(0), "Truth or Consequences", false, TRUTH)
+                .id();
+            let mut runner = scenario.build();
+            runner.state_mut().turn_direction = direction;
+            runner.cast(spell).commit();
+            let (live, log) = last_team_pass(&mut runner);
+            let before = runner.state().clone();
+            assert!(open_vote(&live).is_some());
+            let boundary = resolve_all_with_a_boundary(&runner);
+            for (initial, mut log) in [(before, log), boundary] {
+                log.format_version = Some(PLAYER_VOTE_FORMAT_VERSION);
+                let mut current = player_from(&initial, log.clone());
+                assert_eq!(current.seek(1).unwrap().waiting_for, live.waiting_for);
+                log.format_version = Some(PLAYER_VOTE_FORMAT_VERSION - 1);
+                assert_refused_at_version(
+                    &mut player_from(&initial, log),
+                    PLAYER_VOTE_FORMAT_VERSION,
+                );
+            }
+        }
+    }
+
+    /// P0 takes P2's Truth or Consequences with Commandeer and leaves before voting. The vote
+    /// goes on from P1 and P2 draws, as when recorded, though P2's own vote would start with P2.
+    #[test]
+    fn legacy_secret_vote_replays_when_its_stolen_spell_goes_back() {
+        const COMMANDEER: &str = "You may exile two blue cards from your hand rather than pay this spell's mana cost.\nGain control of target noncreature spell. You may choose new targets for it. (If that spell is an artifact, enchantment, or planeswalker, the permanent enters under your control.)";
+        let (thief, caster) = (PlayerId(0), PlayerId(2));
+        let mut scenario = GameScenario::new_n_player(4, 5);
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_enchantment_from_oracle(caster, "Leyline of Anticipation", LEYLINE);
+        for _ in 0..4 {
+            scenario.add_land_to_library_top(caster, "Island");
+        }
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(caster, "Truth or Consequences", false, TRUTH)
+            .id();
+        let commandeer = scenario
+            .add_spell_to_hand_from_oracle(thief, "Commandeer", true, COMMANDEER)
+            .id();
+        let mut runner = scenario.build();
+        let pass_to = |runner: &mut GameRunner, player| {
+            while runner.state().waiting_for != (WaitingFor::Priority { player }) {
+                runner.act(GameAction::PassPriority).unwrap();
+            }
+        };
+        pass_to(&mut runner, caster);
+        runner.cast(spell).commit();
+        pass_to(&mut runner, thief);
+        runner.cast(commandeer).target_object(spell).commit();
+        while !matches!(runner.state().waiting_for, WaitingFor::VoteChoice { .. }) {
+            let action = match runner.state().waiting_for {
+                WaitingFor::Priority { .. } => GameAction::PassPriority,
+                _ => GameAction::DecideOptionalEffect { accept: false },
+            };
+            runner.act(action).unwrap();
+        }
+        assert!(matches!(
+            runner.state().waiting_for,
+            WaitingFor::VoteChoice { player, controller, .. } if player == thief && controller == thief
+        ));
+        let mut steps = vec![(thief, GameAction::Concede { player_id: thief })];
+        for voter in (1..4).map(PlayerId) {
+            let choice = "truth".to_string();
+            steps.push((voter, GameAction::ChooseOption { choice }));
+        }
+        let (live, log) = record_steps(runner.state(), &steps);
+        assert!(matches!(live.waiting_for, WaitingFor::Priority { .. }));
+        assert_eq!(live.players[2].hand.len(), 3);
+        for version in [PLAYER_VOTE_FORMAT_VERSION - 1, PLAYER_VOTE_FORMAT_VERSION] {
+            assert_eq!(replay_at(runner.state(), &log, version).unwrap(), live);
+        }
+    }
+
+    /// P0 copies P1's Truth or Consequences with Twincast. Both pass automatically, so the last
+    /// ballot of the copy's vote opens the vote of P1's own spell, which used to start with P1.
+    #[test]
+    fn legacy_secret_vote_is_refused_when_it_opens_as_another_ends() {
+        const TWINCAST: &str =
+            "Copy target instant or sorcery spell. You may choose new targets for the copy.";
+        let (copier, caster) = (PlayerId(0), PlayerId(1));
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_enchantment_from_oracle(caster, "Leyline of Anticipation", LEYLINE);
+        for _ in 0..4 {
+            scenario.add_land_to_library_top(copier, "Island");
+        }
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(caster, "Truth or Consequences", false, TRUTH)
+            .id();
+        let twincast = scenario
+            .add_spell_to_hand_from_oracle(copier, "Twincast", true, TWINCAST)
+            .id();
+        let mut runner = scenario.build();
+        runner.act(GameAction::PassPriority).unwrap();
+        runner.cast(spell).commit();
+        runner.act(GameAction::PassPriority).unwrap();
+        runner.cast(twincast).target_object(spell).commit();
+        while !matches!(runner.state().waiting_for, WaitingFor::VoteChoice { .. }) {
+            let action = match runner.state().waiting_for {
+                WaitingFor::Priority { .. } => GameAction::PassPriority,
+                _ => GameAction::KeepAllCopyTargets,
+            };
+            runner.act(action).unwrap();
+        }
+        let truth = || GameAction::ChooseOption {
+            choice: "truth".to_string(),
+        };
+        runner.act(truth()).unwrap();
+        for player in [copier, caster] {
+            let mode = PriorityPassingMode::AutoPass;
+            crate::game::engine::select_priority_passing_mode(runner.state_mut(), player, mode)
+                .unwrap();
+        }
+        let (live, log) = record_steps(runner.state(), &[(caster, truth())]);
+        assert_eq!(live.players[0].hand.len(), 2, "the copy resolved");
+        assert!(matches!(
+            &live.waiting_for,
+            WaitingFor::VoteChoice { player, controller, ballots, .. }
+                if *player == copier && *controller == caster && ballots.is_empty()
+        ));
+        let current = replay_at(runner.state(), &log, PLAYER_VOTE_FORMAT_VERSION);
+        assert_eq!(current.unwrap(), live);
+        let older = replay_at(runner.state(), &log, PLAYER_VOTE_FORMAT_VERSION - 1);
+        assert!(matches!(older, Err(ReplayError::Desync { index: 0, .. })));
+    }
+
+    fn vote_prompt_recordings(runner: &GameRunner) -> [(GameState, ReplayLog); 2] {
+        let initial = runner.state();
+        let mut pass = ReplayLog::new(two_player_header(5));
+        let (actor, action) = next_priority_pass(initial).unwrap();
+        pass.push_action(actor, action);
+        pass.format_version = Some(PLAYER_VOTE_FORMAT_VERSION - 1);
+        let before = player_from(initial, pass)
+            .seek(1)
+            .expect("unaffected pass")
+            .clone();
+        let mut last = ReplayLog::new(two_player_header(5));
+        let (actor, action) = next_priority_pass(&before).unwrap();
+        last.push_action(actor, action);
+        [resolve_all_with_a_boundary(runner), (before, last)]
+    }
+
     fn assert_refused_at_version(player: &mut ReplayPlayer, version: u32) {
         let error = player.seek(1).expect_err("refused");
         assert!(
@@ -4827,14 +5623,22 @@ mod tests {
         );
     }
 
-    /// P0 proposes to resolve the stack of `runner`, and the recording holds P1's consent with
-    /// the Resolve All boundary after it. Only a run without an auto-pass baseline takes one:
-    /// the consent of a newer run resolves the stack itself, as an ordinary action.
+    /// The player with priority proposes to resolve the stack of `runner`, and the recording
+    /// holds the other player's consent with the Resolve All boundary after it. Only a run
+    /// without an auto-pass baseline takes one: the consent of a newer run resolves the stack
+    /// itself, as an ordinary action.
     fn resolve_all_with_a_boundary(runner: &GameRunner) -> (GameState, ReplayLog) {
         let mut initial = runner.state().clone();
         assert_eq!(initial.stack.len(), 1);
+        let requester = initial.priority_player;
+        let responder = crate::game::topology::priority_pass_participants(&initial)
+            .into_iter()
+            .find(|p| {
+                *p != crate::game::topology::priority_pass_representative(&initial, requester)
+            })
+            .expect("the other side");
         initial.auto_pass.insert(
-            PlayerId(1),
+            responder,
             AutoPassMode::UntilTurnBoundary {
                 until: TurnBoundary::EndOfCurrentTurn,
             },
@@ -4843,22 +5647,22 @@ mod tests {
             max_resolutions: 0,
             scope: ResolveAllScope::Shared,
         };
-        apply(&mut initial, PlayerId(0), begin).expect("P0 begins Resolve All");
+        apply(&mut initial, requester, begin).expect("begin Resolve All");
         let WaitingFor::ResolveAllConsent { epoch, .. } = initial.waiting_for else {
-            panic!("P1 is asked for consent: {:?}", initial.waiting_for);
+            panic!("expected consent prompt: {:?}", initial.waiting_for);
         };
         let run = initial.resolve_all_consent_run.as_mut();
         run.expect("the consent run").auto_pass_baseline = None;
 
         let mut log = ReplayLog::new(two_player_header(5));
         log.push_action(
-            PlayerId(1),
+            responder,
             GameAction::RespondResolveAllConsent {
                 epoch,
                 decision: ResolveAllConsentDecision::Grant,
             },
         );
-        log.push_resolve_all_boundary(PlayerId(0));
+        log.push_resolve_all_boundary(requester);
         (initial, log)
     }
 

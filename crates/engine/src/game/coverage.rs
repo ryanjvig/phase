@@ -1424,6 +1424,9 @@ fn fmt_typed_filter(tf: &TypedFilter) -> String {
             FilterProp::Targets { filter } => {
                 parts.push(format!("targets {}", fmt_target(filter)));
             }
+            FilterProp::CastWithManaFrom { filter } => {
+                parts.push(format!("cast with mana from {}", fmt_target(filter)));
+            }
             FilterProp::Named { name } => parts.push(format!("named \"{name}\"")),
             FilterProp::IsChosenColor { chosen_by } => parts.push(
                 match chosen_by {
@@ -2205,6 +2208,9 @@ fn fmt_quantity_ref(qty: &QuantityRef) -> String {
         }
         QuantityRef::DistinctCounterKindsAmong { filter } => {
             format!("# of counter kinds among {}", fmt_target(filter))
+        }
+        QuantityRef::VotesReceived { player } => {
+            format!("votes received ({})", fmt_player_scope(player))
         }
         QuantityRef::VoteCount { choice_index } => format!("# of votes for choice {choice_index}"),
         QuantityRef::DieResultCount { filter, tally } => {
@@ -4810,6 +4816,10 @@ fn effect_details(effect: &Effect) -> Vec<(String, String)> {
         } => {
             d.push(("mv limit".into(), format!("{:?}", mana_value_limit)));
             d.push(("player".into(), format!("{player:?}")));
+        }
+        Effect::BidLife { bidders, opening } => {
+            d.push(("bidders".into(), format!("{bidders:?}")));
+            d.push(("opening".into(), format!("{opening:?}")));
         }
         Effect::PhysicalContest { kind, contestant } => {
             d.push(("contest".into(), format!("{kind:?}")));
@@ -12863,10 +12873,10 @@ fn record_player_count_attr_support(
 }
 
 /// Coverage for the windowed history families read by
-/// `effects::candidate_player_scalar`. Both life-loss windows are readable.
-/// A this-turn spell attr, a filtered last-turn spell attr, `CardsCycled`, and
-/// `DamageDealtThisTurn` (both windows) fail closed in that reader and must
-/// remain `Unhandled`. Other attrs are unchanged.
+/// `effects::candidate_player_scalar_with_state`. Life loss and an unfiltered
+/// spell count are readable over both windows. A filtered spell count,
+/// `CardsCycled`, and `DamageDealtThisTurn` (both windows) fail closed in that
+/// reader and must remain `Unhandled`. Other attrs are unchanged.
 fn window_attr_support(attr: &QuantityRef) -> FeatureSupport {
     use FeatureSupport::*;
     match attr {
@@ -12962,6 +12972,7 @@ fn window_attr_support(attr: &QuantityRef) -> FeatureSupport {
         | QuantityRef::EnergyPaidOrLostThisTurn
         | QuantityRef::BendTypesThisTurn
         | QuantityRef::LifeGained { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -13499,6 +13510,7 @@ fn quantity_ref_feature(qref: &QuantityRef) -> (&'static str, FeatureSupport) {
         }
         QuantityRef::DistinctCounterKindsAmong { .. } => ("DistinctCounterKindsAmong", Handled),
         QuantityRef::VoteCount { .. } => ("VoteCount", Handled),
+        QuantityRef::VotesReceived { .. } => ("VotesReceived", Handled),
         QuantityRef::DieResultCount { .. } => ("DieResultCount", Handled),
         QuantityRef::CoinFlipCount { .. } => ("CoinFlipCount", Handled),
         QuantityRef::PreviousEffectAmount { .. } => ("PreviousEffectAmount", Handled),
@@ -14837,6 +14849,41 @@ fn split_trigger_variants(norm: &str) -> Option<Vec<String>> {
     None
 }
 
+fn self_combat_trigger_head(input: &str) -> nom::IResult<&str, &str> {
+    nom::sequence::terminated(
+        alt((tag("whenever"), tag("when"))),
+        tag(" ~ attack or block,"),
+    )
+    .parse(input)
+}
+
+// CR 603.1b: a single printed "attack or block" trigger can be represented by
+// two events. An Unknown event retains its description, so text alone cannot
+// establish that the parser kept both branches.
+fn split_self_combat_trigger<'a>(
+    keyword: &str,
+    body: &str,
+    card_name_lower: &str,
+    elements: &'a [ParsedElement<'a>],
+) -> Option<Vec<&'a ParsedElement<'a>>> {
+    [
+        ("attack", TriggerMode::Attacks),
+        ("block", TriggerMode::Blocks),
+    ]
+    .into_iter()
+    .map(|(verb, mode)| {
+        let expected = format!("{keyword} ~ {verb},{body}");
+        elements.iter().find(|element| {
+            matches!(element, ParsedElement::Trigger(t)
+                    if t.mode == mode && t.valid_card == Some(TargetFilter::SelfRef))
+                && element
+                    .description_lower()
+                    .is_some_and(|desc| normalize_for_matching(&desc, card_name_lower) == expected)
+        })
+    })
+    .collect()
+}
+
 fn mana_color_word(color: ManaColor) -> &'static str {
     match color {
         ManaColor::White => "white",
@@ -15021,25 +15068,41 @@ fn audit_card_lines(oracle_text: &str, face: &CardFace) -> Vec<SemanticFinding> 
         let norm = normalize_for_matching(&effective_lower, &card_name_lower);
         // --- Match this line to parsed element(s) ---
         let mut matched_via_split = false;
-        let mut matched: Vec<&ParsedElement<'_>> = elements
-            .iter()
-            .filter(|e| {
-                if let Some(desc) = e.description_lower() {
-                    // Try both raw and normalized matching against the effective text.
-                    // Also normalize the description side to handle cases where the
-                    // description has card-name references that norm also replaced.
-                    let desc_norm = normalize_for_matching(&desc, &card_name_lower);
-                    desc.contains(effective_lower.as_str())
-                        || effective_lower.contains(desc.as_str())
-                        || desc.contains(&norm)
-                        || norm.contains(desc.as_str())
-                        || desc_norm.contains(&norm)
-                        || norm.contains(desc_norm.as_str())
-                } else {
-                    false
-                }
-            })
-            .collect();
+        let mut matched: Vec<&ParsedElement<'_>> = if let Ok((body, keyword)) =
+            self_combat_trigger_head(&norm)
+        {
+            // A surviving branch can retain the full printed line. Require both
+            // typed events before any generic description can credit the line.
+            let Some(pair) = split_self_combat_trigger(keyword, body, &card_name_lower, &elements)
+            else {
+                findings.push(SemanticFinding::SilentDrop {
+                    oracle_line: line.to_string(),
+                });
+                continue;
+            };
+            matched_via_split = true;
+            pair
+        } else {
+            elements
+                .iter()
+                .filter(|e| {
+                    if let Some(desc) = e.description_lower() {
+                        // Try both raw and normalized matching against the effective text.
+                        // Also normalize the description side to handle cases where the
+                        // description has card-name references that norm also replaced.
+                        let desc_norm = normalize_for_matching(&desc, &card_name_lower);
+                        desc.contains(effective_lower.as_str())
+                            || effective_lower.contains(desc.as_str())
+                            || desc.contains(&norm)
+                            || norm.contains(desc.as_str())
+                            || desc_norm.contains(&norm)
+                            || norm.contains(desc_norm.as_str())
+                    } else {
+                        false
+                    }
+                })
+                .collect()
+        };
         if matched.is_empty() {
             if let Some(variants) = split_trigger_variants(&norm) {
                 let split_matched: Vec<&ParsedElement<'_>> = variants
@@ -28744,9 +28807,10 @@ have been revealed, Aggressive Detective deals 2 damage to each opponent.";
     }
 
     /// C5 (D3): Check coverage at both the top-level quantity and nested
-    /// candidate attr positions. The candidate reader supports both life-loss
-    /// windows, but only the unfiltered last-turn spell count. The unmodified
-    /// Howler face is the positive control for the substituted conditions.
+    /// candidate attr positions. The candidate reader supports life loss and an
+    /// unfiltered spell count over both windows, but no filtered spell count. The
+    /// unmodified Howler face is the positive control for the substituted
+    /// conditions.
     #[test]
     fn windowed_history_coverage_distinguishes_supported_payloads() {
         let supported_with = |condition: TriggerCondition| {
@@ -28761,8 +28825,13 @@ have been revealed, Aggressive Detective deals 2 damage to each opponent.";
                 window,
             })
         };
-        assert!(supported_with(spell_attr(None, TurnWindow::LastTurn)));
         for window in [TurnWindow::ThisTurn, TurnWindow::LastTurn] {
+            assert!(supported_with(spell_attr(None, window)));
+            // Nested attr the per-candidate reader fails closed on.
+            assert!(!supported_with(spell_attr(
+                Some(TargetFilter::Typed(TypedFilter::creature())),
+                window
+            )));
             assert!(supported_with(existential_over_attr(
                 QuantityRef::LifeLost {
                     player: PlayerScope::ScopedPlayer,
@@ -28780,12 +28849,6 @@ have been revealed, Aggressive Detective deals 2 damage to each opponent.";
                 rhs: QuantityExpr::Fixed { value: 1 },
             }));
         }
-        // Nested attrs the per-candidate reader fails closed on.
-        assert!(!supported_with(spell_attr(
-            Some(TargetFilter::Typed(TypedFilter::creature())),
-            TurnWindow::LastTurn
-        )));
-        assert!(!supported_with(spell_attr(None, TurnWindow::ThisTurn)));
         // Top-level filtered last-turn spell count: no per-spell data survives.
         assert!(!supported_with(TriggerCondition::QuantityComparison {
             lhs: QuantityExpr::Ref {
@@ -30024,6 +30087,55 @@ have been revealed, Aggressive Detective deals 2 damage to each opponent.";
         assert!(is_keyword_line(
             "firebending x, where x is this creature's power."
         ));
+    }
+
+    #[test]
+    fn audit_requires_both_self_combat_events() {
+        const NAME: &str = "Bebop & Rocksteady";
+        const ORACLE: &str =
+            "Whenever Bebop & Rocksteady attack or block, sacrifice a permanent unless you discard a card.";
+        let parsed =
+            crate::parser::parse_oracle_text(ORACLE, NAME, &[], &["Creature".to_string()], &[]);
+        let mut face = make_face();
+        face.name = NAME.to_string();
+        face.oracle_text = Some(ORACLE.to_string());
+        face.triggers = parsed.triggers;
+        assert_eq!(face.triggers.len(), 2);
+        let findings = audit_card_lines(ORACLE, &face);
+        assert!(findings.is_empty(), "{findings:?}");
+
+        let assert_drop = |broken: &CardFace| {
+            let findings = audit_card_lines(ORACLE, broken);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| matches!(f, SemanticFinding::SilentDrop { .. })),
+                "{findings:?}"
+            );
+        };
+        for mode in [TriggerMode::Attacks, TriggerMode::Blocks] {
+            let mut broken = face.clone();
+            let index = broken.triggers.iter().position(|t| t.mode == mode).unwrap();
+            broken.triggers[index].mode = TriggerMode::Unknown("unrecognized event".to_string());
+            assert_drop(&broken);
+            broken.triggers.remove(index);
+            assert_drop(&broken);
+
+            let survivor = &mut broken.triggers[0];
+            survivor.description = Some(ORACLE.to_string());
+            survivor.execute.as_mut().unwrap().description = None;
+            assert_drop(&broken);
+
+            let mut wrong_subject = face.clone();
+            wrong_subject.triggers[index].valid_card = Some(TargetFilter::Any);
+            assert_drop(&wrong_subject);
+
+            let mut wrong_description = face.clone();
+            let branch = &mut wrong_description.triggers[index];
+            branch.description = Some(ORACLE.to_string());
+            branch.execute.as_mut().unwrap().description = None;
+            assert_drop(&wrong_description);
+        }
     }
 
     #[test]

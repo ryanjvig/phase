@@ -161,7 +161,8 @@ pub const DEBUG_CENSUS: &[(&str, PositionRead, &str)] = &[
     (
         "ManaPool",
         PositionRead::Through(&["ManaShape", "ManaPipId"]),
-        "omits provenance, compared through is_verified, and next_slot, a slot allocator",
+        "omits provenance, compared through is_verified, next_slot, a slot allocator, and sources, \
+         what made each unit",
     ),
     ("ObjectMap", PositionRead::Fieldwise, "renders every entry"),
     (
@@ -239,7 +240,7 @@ pub const PARTIAL_EQ_CENSUS: &[(&str, PositionRead, &str)] = &[
     (
         "ManaPool",
         PositionRead::Through(&["ManaShape", "ManaPipId"]),
-        "skips each unit's pip",
+        "skips each unit's pip, and sources, what made each unit",
     ),
     (
         "ResolvedAbility",
@@ -919,6 +920,7 @@ fn compare(a: &GameState, b: &GameState, first: bool) -> Vec<RepetitionField> {
         copied_card_data,
         stored_face_cleanup_rules,
         solved_trigger_rules,
+        shared_draw_count_rules,
         booster_shelf,
         booster_pack_pool,
         log_player_names,
@@ -938,6 +940,7 @@ fn compare(a: &GameState, b: &GameState, first: bool) -> Vec<RepetitionField> {
         exile_rider_countered_ids,
         last_vote_ballots,
         die_results_this_resolution,
+        votes_received_this_resolution,
         coin_flips_this_resolution,
         player_actions_this_way,
         settled_discards_this_way,
@@ -1132,13 +1135,13 @@ fn compare(a: &GameState, b: &GameState, first: bool) -> Vec<RepetitionField> {
         named_color_this_resolution, named_label_this_resolution, named_card_name_this_resolution,
         placed_sticker_this_resolution, noted_numbers_this_resolution, last_chosen_damage_source,
         all_creature_types, all_card_names, card_identity_rules, copied_card_data, stored_face_cleanup_rules,
-        solved_trigger_rules, booster_shelf,
+        solved_trigger_rules, shared_draw_count_rules, booster_shelf,
         booster_pack_pool, log_player_names,
         last_created_token_ids, last_revealed_ids, revealed_publications,
         private_library_piles, unindexed_library_pile_reveals,
         last_parent_target_missing_reason, last_searched_zone_owner, private_look_ids,
         private_look_player, last_zone_changed_ids, last_put_at_library_position_arrived,
-        exile_rider_countered_ids, last_vote_ballots, die_results_this_resolution,
+        exile_rider_countered_ids, last_vote_ballots, die_results_this_resolution, votes_received_this_resolution,
         coin_flips_this_resolution, last_effect_amount,
         last_effect_excess_amount, die_result_this_resolution, die_result_publication,
         last_effect_count, control_change_captures, next_control_change_capture_id,
@@ -3211,6 +3214,7 @@ impl AdvanceOperands for SpellCastRecord {
             was_kicked: _,
             spell_object_id,
             prepared_copy_source,
+            mana_source_types: _,
         } = self;
         linked_exile.operands(f);
         spell_object_id.operands(f);
@@ -4526,7 +4530,7 @@ impl AdvanceOperands for SpellContext {
             linked_exile_reader,
             prior_player_choices: _,
             table_quality_choice_seat: _,
-            table_quality_choice_team: _,
+            pending_team_seats: _,
             object_player_assignment: _,
             pending_choice_member,
             trigger_bound_player: _,
@@ -5910,6 +5914,7 @@ impl AdvanceOperands for WaitingFor {
             | WaitingFor::ChooseAnnouncingOpponent { .. }
             | WaitingFor::ClashCardPlacement { .. }
             | WaitingFor::PhysicalContest { .. }
+            | WaitingFor::AuctionBid { .. }
             | WaitingFor::VoteChoice { .. }
             | WaitingFor::SeparatePilesChooseOpponent { .. }
             | WaitingFor::SeparatePilesPartition { .. }
@@ -6007,6 +6012,7 @@ impl AdvanceOperands for GameAction {
             | GameAction::ChooseStartingPlayer { .. }
             | GameAction::ChooseDrawStepPlayer { .. }
             | GameAction::ChooseOption { .. }
+            | GameAction::SubmitBid { .. }
             | GameAction::SubmitVoteCandidate { .. }
             | GameAction::SubmitSpellbookDraft { .. }
             | GameAction::SubmitPilePartition { .. }
@@ -7937,7 +7943,7 @@ fn pool_positional(slice: &RepetitionSlice, start: &GameState) -> Vec<PoolPositi
             Some(ResolvedRulesCommand::ManaInsert(command)) => {
                 inserted.insert(command.unit.pip_id);
                 if let Some(pool) = pools.get_mut(&command.player) {
-                    pool.insert_journaled(command.unit.clone());
+                    pool.insert_journaled(command.unit.clone(), None);
                 }
             }
             Some(ResolvedRulesCommand::ManaSpend(command)) => {
@@ -8003,7 +8009,7 @@ fn pool_successors(
         match &record.command {
             Some(ResolvedRulesCommand::ManaInsert(command)) => {
                 if let Some(pool) = pools.get_mut(&command.player) {
-                    pool.insert_journaled(minted(entry, &command.unit)?);
+                    pool.insert_journaled(minted(entry, &command.unit)?, None);
                 }
             }
             Some(ResolvedRulesCommand::ManaSpend(command)) => {

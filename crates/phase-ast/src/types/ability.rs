@@ -1854,6 +1854,14 @@ pub enum FreeEntry {
     Number { min: u32, max: u32 },
 }
 
+/// CR 608.2c: the controller's opening bid in a life auction, either printed
+/// ("a bid of 1") or announced on resolution ("a bid of any number").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BidOpening {
+    Fixed(u32),
+    ControllerChooses,
+}
+
 impl Serialize for ChoiceType {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -8859,6 +8867,12 @@ pub enum FilterProp {
     Targets {
         filter: Box<TargetFilter>,
     },
+    /// CR 106.3 + CR 601.2h: at least one mana spent to cast this spell came from a
+    /// source matching `filter`, judged as the source was when it made the mana.
+    /// "that mana from a Treasure was spent to cast" (Rain of Riches).
+    CastWithManaFrom {
+        filter: Box<TargetFilter>,
+    },
     /// CR 115.1 + CR 707.10: Matches objects that could be chosen as a target of
     /// the triggering spell on the stack. Used for Zada, Hedron Grinder's "for
     /// each other creature you control that the spell could target" copy count.
@@ -9008,6 +9022,7 @@ impl FilterProp {
             FilterProp::DifferentNameFrom { .. }
             | FilterProp::DistinctFrom { .. }
             | FilterProp::SharesQuality { .. }
+            | FilterProp::CastWithManaFrom { .. }
             | FilterProp::Targets { .. }
             | FilterProp::TargetsOnly { .. }
             | FilterProp::CanEnchant { .. } => false,
@@ -10413,6 +10428,7 @@ fn filter_prop_binds_prior_target(prop: &FilterProp) -> bool {
         | FilterProp::FaceDown
         | FilterProp::Transformed
         | FilterProp::TargetsOnly { .. }
+        | FilterProp::CastWithManaFrom { .. }
         | FilterProp::Targets { .. }
         | FilterProp::CouldBeTargetedByTriggeringSpell
         | FilterProp::HasXInManaCost
@@ -10565,8 +10581,10 @@ pub fn filter_prop_contains(prop: &FilterProp, leaf: &dyn Fn(&TargetFilter) -> b
             to: AttachmentReferent::Host { filter },
         } => recurse(filter),
         FilterProp::SharesQuality { reference, .. } => reference.as_deref().is_some_and(recurse),
-        // CR 115.9b/9c: the stack entry's target-side filters.
-        FilterProp::Targets { filter } | FilterProp::TargetsOnly { filter } => recurse(filter),
+        // CR 115.9b/9c + CR 106.3: the stack entry's target-side and mana-source filters.
+        FilterProp::Targets { filter }
+        | FilterProp::TargetsOnly { filter }
+        | FilterProp::CastWithManaFrom { filter } => recurse(filter),
         // CR 608.2c: prop-level combinators.
         FilterProp::Not { prop } => filter_prop_contains(prop, leaf),
         FilterProp::AnyOf { props } => props.iter().any(|p| filter_prop_contains(p, leaf)),
@@ -10875,9 +10893,9 @@ pub fn filter_prop_grammar_any(
             FilterProp::SharesQuality { reference, .. } => reference
                 .as_deref()
                 .is_some_and(|inner| filter_grammar_any(inner, visit)),
-            FilterProp::Targets { filter } | FilterProp::TargetsOnly { filter } => {
-                filter_grammar_any(filter, visit)
-            }
+            FilterProp::Targets { filter }
+            | FilterProp::TargetsOnly { filter }
+            | FilterProp::CastWithManaFrom { filter } => filter_grammar_any(filter, visit),
             // The filter-matched host is part of the filter grammar: its inner
             // filter can itself name a target, event subject or typed quality.
             FilterProp::AttachedTo {
@@ -11194,6 +11212,7 @@ pub fn quantity_ref_grammar_any(
         | QuantityRef::EnergyPaidOrLostThisTurn
         | QuantityRef::BendTypesThisTurn
         | QuantityRef::LifeGained { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -11519,17 +11538,17 @@ pub fn rewrite_filter_prop<C>(
                 )
             })
         }
-        FilterProp::Targets { filter } | FilterProp::TargetsOnly { filter } => {
-            rewrite_filter_props(
-                filter,
-                rewrite_node,
-                rewrite,
-                post_property,
-                complete,
-                object_information_available,
-                slot_context,
-            )
-        }
+        FilterProp::Targets { filter }
+        | FilterProp::TargetsOnly { filter }
+        | FilterProp::CastWithManaFrom { filter } => rewrite_filter_props(
+            filter,
+            rewrite_node,
+            rewrite,
+            post_property,
+            complete,
+            object_information_available,
+            slot_context,
+        ),
         FilterProp::Not { prop } => rewrite_filter_prop(
             prop,
             rewrite_node,
@@ -12084,6 +12103,7 @@ fn rewrite_quantity_ref_filter_props<C>(
         | QuantityRef::EnergyPaidOrLostThisTurn
         | QuantityRef::BendTypesThisTurn
         | QuantityRef::LifeGained { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -12324,8 +12344,28 @@ fn spell_history_prop_is_evaluable(prop: &FilterProp) -> bool {
         }
         FilterProp::Cmc { value, .. } => matches!(value, QuantityExpr::Fixed { .. }),
         FilterProp::ManaValueParity { parity } => matches!(parity, ParitySource::Fixed(_)),
+        FilterProp::CastWithManaFrom { filter } => type_line_filter_is_evaluable(filter),
         FilterProp::AnyOf { props } => props.iter().all(spell_history_prop_is_evaluable),
         FilterProp::Not { prop } => spell_history_prop_is_evaluable(prop),
+        _ => false,
+    }
+}
+
+/// CR 205.1: a `SpellCastRecord` keeps only the type line of each source its mana came from.
+fn type_line_filter_is_evaluable(filter: &TargetFilter) -> bool {
+    match filter {
+        TargetFilter::Typed(typed) => {
+            typed.controller.is_none()
+                && typed.properties.iter().all(|prop| {
+                    matches!(
+                        prop,
+                        FilterProp::HasSupertype { .. } | FilterProp::NotSupertype { .. }
+                    )
+                })
+        }
+        TargetFilter::And { filters } | TargetFilter::Or { filters } => {
+            filters.iter().all(type_line_filter_is_evaluable)
+        }
         _ => false,
     }
 }
@@ -13143,6 +13183,7 @@ pub fn instruction_object_reach(effect: &Effect) -> InstructionObjectReach<'_> {
         | Effect::ExileFromTopUntil { .. }
         | Effect::RevealUntil { .. }
         | Effect::Discover { .. }
+        | Effect::BidLife { .. }
         | Effect::PhysicalContest { .. }
         | Effect::Heist { .. }
         | Effect::HeistExile
@@ -14384,7 +14425,9 @@ fn filter_prop_has_unsupported_selected_ref(prop: &FilterProp, nested: bool) -> 
         FilterProp::CanEnchant { target } => {
             target_filter_has_unsupported_selected_ref(target, true)
         }
-        FilterProp::Targets { filter } | FilterProp::TargetsOnly { filter } => {
+        FilterProp::Targets { filter }
+        | FilterProp::TargetsOnly { filter }
+        | FilterProp::CastWithManaFrom { filter } => {
             target_filter_has_unsupported_selected_ref(filter, true)
         }
         FilterProp::DifferentNameFrom { filter } => {
@@ -14758,6 +14801,7 @@ fn quantity_ref_has_unsupported_selected_ref(qty: &QuantityRef) -> bool {
         | QuantityRef::LifeGained {
             basis: LifeGainBasis::ThisTurn(player),
         }
+        | QuantityRef::VotesReceived { player }
         | QuantityRef::CardsDrawnThisTurn { player }
         | QuantityRef::CardsDrawnLastTurn { player }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { player }
@@ -16791,6 +16835,8 @@ pub enum QuantityRef {
     /// the tally). Used by vote-tally effects ("for each X vote, do Y") whose
     /// per-choice count is bound to this ref during vote-block parsing.
     VoteCount { choice_index: u32 },
+    /// CR 701.38b: ballots naming this player in the last player vote this resolution.
+    VotesReceived { player: PlayerScope },
     /// CR 706.4 + CR 706.6 + CR 608.2c: A count over the individual results of
     /// the most recent completed die roll instruction in this resolution that
     /// match `filter` (`None`: every result), tallied per `tally` ("for each
@@ -16871,6 +16917,7 @@ impl QuantityRef {
             | QuantityRef::LifeGained {
                 basis: LifeGainBasis::ThisTurn(player),
             }
+            | QuantityRef::VotesReceived { player }
             | QuantityRef::CardsDrawnThisTurn { player }
             | QuantityRef::CardsDrawnLastTurn { player }
             | QuantityRef::OpponentSpellsCastSinceLastTurn { player }
@@ -17113,6 +17160,7 @@ impl QuantityRef {
             | QuantityRef::EnergyPaidOrLostThisTurn
             | QuantityRef::BendTypesThisTurn
             | QuantityRef::LifeGained { .. }
+            | QuantityRef::VotesReceived { .. }
             | QuantityRef::CardsDrawnThisTurn { .. }
             | QuantityRef::LandsPlayedThisTurn { .. }
             | QuantityRef::TurnsTaken
@@ -17164,6 +17212,7 @@ impl QuantityRef {
             | QuantityRef::LifeGained {
                 basis: LifeGainBasis::ThisTurn(player),
             }
+            | QuantityRef::VotesReceived { player }
             | QuantityRef::CardsDrawnThisTurn { player }
             | QuantityRef::CardsDrawnLastTurn { player }
             | QuantityRef::OpponentSpellsCastSinceLastTurn { player }
@@ -18233,6 +18282,7 @@ pub fn quantity_ref_object_scope_read(qty: &QuantityRef) -> ObjectScopeRead {
         // Player-scoped quantities.
         | QuantityRef::HandSize { .. } | QuantityRef::LifeTotal { .. } | QuantityRef::GraveyardSize { .. }
         | QuantityRef::StartingLifeTotal { .. } | QuantityRef::StartingDeckSize { .. } | QuantityRef::LifeLost { .. } | QuantityRef::PartySize { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::Speed { .. } | QuantityRef::LifeGained { .. } | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -18554,6 +18604,7 @@ impl Effect {
             | Effect::LoseAllPlayerCounters { .. }
             | Effect::ExileFromTopUntil { .. }
             | Effect::RevealUntil { .. }
+            | Effect::BidLife { .. }
             | Effect::PhysicalContest { .. }
             | Effect::PutAtLibraryPosition { .. }
             | Effect::ChooseDrawnThisTurnPayOrTopdeck { .. }
@@ -18867,6 +18918,7 @@ pub fn indicated_action_commit(effect: &Effect) -> IndicatedActionCommit {
         | Effect::LoseAllPlayerCounters { .. }
         | Effect::ExileFromTopUntil { .. }
         | Effect::RevealUntil { .. }
+        | Effect::BidLife { .. }
         | Effect::PhysicalContest { .. }
         | Effect::PutAtLibraryPosition { .. }
         | Effect::ChooseDrawnThisTurnPayOrTopdeck { .. }
@@ -29773,6 +29825,12 @@ pub enum Effect {
         )]
         player: TargetFilter,
     },
+    /// CR 608.2c: an ascending life auction. The payoff chain refers to
+    /// the winning player through ScopedPlayer and their revealed number.
+    BidLife {
+        bidders: PlayerFilter,
+        opening: BidOpening,
+    },
     /// "You and [player] have a [staring | breath-holding] contest" (Eye to Eye,
     /// Mouth to Mouth). The resolving ability's controller and `contestant` take
     /// part in a real-time sustained-clicking adaptation of the physical contest
@@ -32358,6 +32416,7 @@ fn filter_prop_target_slot_filter(
             reference.as_deref().and_then(filter_target_slot_filter)
         }
         crate::types::ability::FilterProp::TargetsOnly { filter }
+        | crate::types::ability::FilterProp::CastWithManaFrom { filter }
         | crate::types::ability::FilterProp::Targets { filter } => {
             filter_target_slot_filter(filter)
         }
@@ -32796,6 +32855,7 @@ fn quantity_ref_recipient_read_with(
         | QuantityRef::PartySize { player }
         | QuantityRef::Speed { player }
         | QuantityRef::LifeGained { basis: LifeGainBasis::ThisTurn(player) }
+        | QuantityRef::VotesReceived { player }
         | QuantityRef::CardsDrawnThisTurn { player }
         | QuantityRef::CardsDrawnLastTurn { player }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { player }
@@ -33118,6 +33178,7 @@ fn filter_prop_recipient_read(prop: &FilterProp) -> RecipientRead {
         // recipient. Do not walk their payloads.
         FilterProp::DifferentNameFrom { .. }
         | FilterProp::DistinctFrom { .. }
+        | FilterProp::CastWithManaFrom { .. }
         | FilterProp::Targets { .. }
         | FilterProp::TargetsOnly { .. }
         // CR 701.3a: the filter-matched host axis resolves its host set from the
@@ -33476,6 +33537,7 @@ fn filter_prop_protection_read(prop: &FilterProp) -> ProtectionSourceRead {
         | FilterProp::FaceDown
         | FilterProp::Transformed
         | FilterProp::TargetsOnly { .. }
+        | FilterProp::CastWithManaFrom { .. }
         | FilterProp::Targets { .. }
         | FilterProp::CouldBeTargetedByTriggeringSpell
         | FilterProp::HasXInManaCost
@@ -34249,6 +34311,9 @@ fn normalized_filter_prop(prop: FilterProp) -> FilterProp {
         FilterProp::Targets { filter } => FilterProp::Targets {
             filter: Box::new(filter.normalized()),
         },
+        FilterProp::CastWithManaFrom { filter } => FilterProp::CastWithManaFrom {
+            filter: Box::new(filter.normalized()),
+        },
         FilterProp::Not { prop } => FilterProp::Not {
             prop: Box::new(normalized_filter_prop(*prop)),
         },
@@ -34457,6 +34522,8 @@ pub enum VoteSubject {
     /// CR 701.38b: vote among the static `choices` words (existing behavior).
     #[default]
     Named,
+    /// CR 701.38b: player candidates relative to each voter.
+    Players { candidates: PlayerFilter },
     /// CR 701.38b: vote among objects matching `candidate_filter`, enumerated
     /// at resolution. `outcome_template` resolves once per winning object with
     /// that object injected as its single target (see
@@ -34477,8 +34544,8 @@ pub enum VoteVisibility {
     /// CR 701.38a procedure: votes are public as cast (existing behavior).
     #[default]
     Open,
-    /// Card-defined: each player votes secretly; tallies are withheld until all
-    /// have voted, then revealed simultaneously (Truth or Consequences).
+    /// Card-defined: each player votes secretly; ballots and tallies are withheld
+    /// until all have voted, then revealed together (Truth or Consequences).
     Secret,
 }
 
@@ -36418,6 +36485,7 @@ impl Effect {
             | Effect::ProliferateTarget { .. }
             | Effect::Populate
             | Effect::Clash
+            | Effect::BidLife { .. }
             // A contestant is a player, never a copied stack object.
             | Effect::PhysicalContest { .. }
             | Effect::Behold { .. }
@@ -36863,6 +36931,7 @@ impl Effect {
             | Effect::Intensify { .. }
             | Effect::DraftFromSpellbook { .. }
             | Effect::ChooseOneOf { .. }
+            | Effect::BidLife { .. }
             | Effect::PhysicalContest { .. }
             // Digital-only Alchemy (no CR entry): the boon installer and the
             // note resolve their slot as operand, never as a donor.
@@ -37391,6 +37460,7 @@ impl Effect {
             | Effect::Behold { .. }
             | Effect::EndTheTurn
             | Effect::EndCombatPhase
+            | Effect::BidLife { .. }
             | Effect::Vote { .. }
             | Effect::Cleanup { .. }
             | Effect::SearchOutsideGame { .. }
@@ -37954,6 +38024,7 @@ impl Effect {
             | Effect::Behold { .. }
             | Effect::EndTheTurn
             | Effect::EndCombatPhase
+            | Effect::BidLife { .. }
             | Effect::Vote { .. }
             | Effect::Cleanup { .. }
             | Effect::SearchOutsideGame { .. }
@@ -38399,7 +38470,7 @@ impl Effect {
             // library." Either way the card stays in its own library.
             Effect::Clash => false,
             // No card moves: the contest is a real-time click race between two players.
-            Effect::PhysicalContest { .. } => false,
+            Effect::PhysicalContest { .. } | Effect::BidLife { .. } => false,
 
             // CR 701.24a: shuffling randomizes "the cards within it" — a reorder,
             // not a move. `Effect::Shuffle` carries a player filter and no
@@ -38987,6 +39058,7 @@ impl Effect {
             | Effect::PayCost { .. }
             | Effect::PhaseIn { .. }
             | Effect::PhaseOut { .. }
+            | Effect::BidLife { .. }
             | Effect::PhysicalContest { .. }
             | Effect::Planeswalk
             | Effect::PreventDamage { .. }
@@ -39669,6 +39741,7 @@ macro_rules! define_effect_quantity_walk {
             | Effect::ProliferateTarget { .. }
             | Effect::Populate
             | Effect::Clash
+            | Effect::BidLife { .. }
             | Effect::PhysicalContest { .. }
             | Effect::Behold { .. }
             | Effect::EndTheTurn
@@ -40114,6 +40187,7 @@ macro_rules! define_nested_definition_walk {
             | Effect::ExileFromTopUntil { .. }
             | Effect::RevealUntil { .. }
             | Effect::Discover { .. }
+            | Effect::BidLife { .. }
             | Effect::PhysicalContest { .. }
             | Effect::Heist { .. }
             | Effect::HeistExile
@@ -40407,6 +40481,7 @@ impl Effect {
             | Effect::CreateEmblem { .. }
             | Effect::CreateBoon { .. }
             | Effect::Discover { .. }
+            | Effect::BidLife { .. }
             | Effect::PhysicalContest { .. }
             | Effect::Heist { .. }
             | Effect::HeistExile
@@ -40686,6 +40761,7 @@ impl Effect {
             | Effect::CreateEmblem { .. }
             | Effect::CreateBoon { .. }
             | Effect::Discover { .. }
+            | Effect::BidLife { .. }
             | Effect::PhysicalContest { .. }
             | Effect::Heist { .. }
             | Effect::HeistExile
@@ -40954,6 +41030,7 @@ pub fn effect_variant_name(effect: &Effect) -> &str {
         Effect::ExileFromTopUntil { .. } => "ExileFromTopUntil",
         Effect::RevealUntil { .. } => "RevealUntil",
         Effect::Discover { .. } => "Discover",
+        Effect::BidLife { .. } => "BidLife",
         Effect::PhysicalContest { .. } => "PhysicalContest",
         Effect::Heist { .. } => "Heist",
         Effect::HeistExile => "HeistExile",
@@ -41221,6 +41298,7 @@ pub enum EffectKind {
     ExileFaceDownPile,
     RevealUntil,
     Discover,
+    BidLife,
     PhysicalContest,
     Heist,
     HeistExile,
@@ -41519,6 +41597,7 @@ impl From<&Effect> for EffectKind {
             Effect::ExileFaceDownPile { .. } => EffectKind::ExileFaceDownPile,
             Effect::RevealUntil { .. } => EffectKind::RevealUntil,
             Effect::Discover { .. } => EffectKind::Discover,
+            Effect::BidLife { .. } => EffectKind::BidLife,
             Effect::PhysicalContest { .. } => EffectKind::PhysicalContest,
             Effect::Heist { .. } => EffectKind::Heist,
             Effect::HeistExile => EffectKind::HeistExile,
@@ -42413,7 +42492,8 @@ pub struct AbilityDefinition {
     pub unlowered_guard: Option<UnloweredGuard>,
     /// CR 607.2a: see [`LinkedExileReturn`]. Always `None` on a finished parse.
     pub linked_exile_return: Option<LinkedExileReturn>,
-    /// Typed intent for SearchLibrary clauses that exile the found card face down.
+    /// CR 406.3: whether this instruction exiles its cards face down. Concealment
+    /// only: permission to look at them is a separate grant.
     /// This is deliberately separate from `FaceDownProfile`, which describes
     /// battlefield characteristics only.
     pub face_down_in_exile: ExileConcealment,

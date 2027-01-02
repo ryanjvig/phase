@@ -496,13 +496,7 @@ pub enum GameAction {
     ChooseOption {
         choice: String,
     },
-    /// CR 701.38b: Cast a vote for one object candidate in an object-pool vote
-    /// (`VoteSubject::Objects` — Council's Judgment, Prime Minister's Cabinet
-    /// Room). `candidate_index` indexes `WaitingFor::VoteChoice.candidate_objects`
-    /// (and the parallel `option_labels`). Index-based — not name-based — so
-    /// two candidates with the same printed name are disambiguated. Named votes
-    /// continue to use `ChooseOption { choice }`; object votes reject the string
-    /// path because their candidates are not canonical option words.
+    /// CR 701.38b: index into the object or player pool, parallel to the option labels.
     SubmitVoteCandidate {
         candidate_index: u32,
     },
@@ -1150,6 +1144,10 @@ pub enum GameAction {
     /// `GameActionKind` ordering of the existing variants stays stable.
     SetLoopRecordingKey {
         key: LoopRecordingKey,
+    },
+    /// CR 608.2d: None declines a standing bid. The opening is mandatory.
+    SubmitBid {
+        amount: Option<u32>,
     },
 }
 
@@ -2332,6 +2330,7 @@ impl ObjectRefs for GameAction {
             | Self::ChooseStartingPlayer { player: _ }
             | Self::ChooseDrawStepPlayer { player: _ }
             | Self::ChooseOption { choice: _ }
+            | Self::SubmitBid { amount: _ }
             | Self::SubmitVoteCandidate { candidate_index: _ }
             | Self::SubmitSpellbookDraft { card: _ }
             | Self::ChoosePile { pile: _ }
@@ -3190,6 +3189,7 @@ impl GameAction {
             | GameAction::ChooseStartingPlayer { .. }
             | GameAction::ChooseDrawStepPlayer { .. }
             | GameAction::ChooseOption { .. }
+            | GameAction::SubmitBid { .. }
             | GameAction::SubmitVoteCandidate { .. }
             | GameAction::SubmitSpellbookDraft { .. }
             | GameAction::SubmitPilePartition { .. }

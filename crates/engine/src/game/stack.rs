@@ -116,6 +116,7 @@ pub(super) fn finish_resolving_stack_entry(
     // CR 706.4 + CR 608.2c: the die results end with the resolution that rolled
     // them, including one that paused for a replacement or copy choice.
     state.die_results_this_resolution.clear();
+    state.votes_received_this_resolution.clear();
     // CR 201.4 + CR 608.2c: so does the chosen card name.
     state.named_card_name_this_resolution = None;
     // CR 705.2 + CR 608.2c: so do the coin-flip results.
@@ -1832,6 +1833,24 @@ pub(crate) fn is_spell_copy(state: &GameState, entry: &StackEntry) -> bool {
             .is_some_and(|object| !object.is_represented_by_a_card())
 }
 
+/// CR 109.5 + CR 800.4a: when a controller leaves, their control effect
+/// can end mid-resolution. Keep the recorded controller for substitute
+/// choices if no matching resolution is available.
+pub(crate) fn live_resolving_controller(
+    state: &GameState,
+    source_id: ObjectId,
+    recorded: PlayerId,
+) -> PlayerId {
+    if super::players::is_alive(state, recorded) {
+        return recorded;
+    }
+    state
+        .resolving_stack_entry
+        .as_ref()
+        .filter(|entry| entry.source_id == source_id)
+        .map_or(recorded, |entry| resolving_object_controller(state, entry))
+}
+
 /// CR 109.4 + CR 113.8 + CR 400.7 + CR 608.2h + CR 608.2m + CR 613.1b: the
 /// controller of the object a resolution carrier (`state.resolving_stack_entry`)
 /// records, read now — for a decision the object owes after its resolution began
@@ -3078,6 +3097,7 @@ pub fn resolve_top(state: &mut GameState, events: &mut Vec<GameEvent>) -> u32 {
     // CR 706.4 + CR 608.2c: the individual die results a roll instruction
     // published are this resolution's; no other stack object may read them.
     state.die_results_this_resolution.clear();
+    state.votes_received_this_resolution.clear();
     // CR 201.4 + CR 608.2b: this object's target recheck must not read a name
     // chosen outside its own resolution.
     state.named_card_name_this_resolution = None;

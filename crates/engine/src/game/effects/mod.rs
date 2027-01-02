@@ -99,6 +99,7 @@ mod arrange_library_top;
 pub mod arrange_planar_deck;
 pub mod attach;
 pub mod attractions;
+pub(crate) mod auction;
 pub mod awaken;
 pub mod become_blocked;
 pub mod become_copy;
@@ -1028,17 +1029,17 @@ fn player_control_count_compares_in_trigger_context(
     )
 }
 
-/// Whether `attr` is a spell-count attr that [`candidate_player_scalar`] can
-/// read off a candidate `Player` (the unfiltered last-turn snapshot). The single
-/// predicate shared by the reader arm and by `coverage`'s nested-attr
-/// classifier, so a spell attr the reader fails closed on can never be
-/// classified supported.
+/// Whether `attr` is a spell-count attr that
+/// [`candidate_player_scalar_with_state`] can read for a candidate: an
+/// unfiltered count over either window. `coverage`'s nested-attr classifier
+/// asks this, so a spell attr the reader fails closed on is never classified
+/// supported.
 pub(crate) fn candidate_scalar_reads_spell_attr(attr: &QuantityRef) -> bool {
     matches!(
         attr,
         QuantityRef::SpellsCast {
             filter: None,
-            window: TurnWindow::LastTurn,
+            window: TurnWindow::ThisTurn | TurnWindow::LastTurn,
             ..
         }
     )
@@ -1062,10 +1063,9 @@ pub(crate) fn candidate_player_scalar(p: &Player, attr: &QuantityRef) -> Option<
         })),
         // CR 601.2i + CR 603.4: spells the candidate cast during the previous
         // turn, read from the per-player snapshot latched at the turn boundary
-        // ("a player cast two or more spells last turn"). Gated by
-        // `candidate_scalar_reads_spell_attr`: every other spell attr (a
-        // filtered last-turn count, any this-turn count) has no per-candidate
-        // reader and falls to `None`, failing the candidate closed.
+        // ("a player cast two or more spells last turn"). The this-turn count
+        // needs the game state; a filtered count has no per-candidate reader
+        // and fails the candidate closed (`candidate_scalar_reads_spell_attr`).
         QuantityRef::SpellsCast {
             filter: None,
             window: TurnWindow::LastTurn,
@@ -1112,7 +1112,8 @@ pub(crate) fn candidate_player_scalar(p: &Player, attr: &QuantityRef) -> Option<
 }
 
 /// Read a `PlayerFilter::PlayerAttribute` for the candidate. Game state
-/// supplies team totals, shared zones and the battlefield entry ledger.
+/// supplies team totals, shared zones and this turn's cast and battlefield
+/// entry ledgers.
 pub(crate) fn candidate_player_scalar_with_state(
     state: &crate::types::game_state::GameState,
     candidate: &Player,
@@ -1123,6 +1124,9 @@ pub(crate) fn candidate_player_scalar_with_state(
         return Some(value);
     }
     match attr {
+        QuantityRef::VotesReceived { .. } => {
+            Some(crate::game::quantity::votes_received(state, candidate.id))
+        }
         QuantityRef::CardsCycled { .. } => None,
         // CR 119.1 + CR 810.9a: the candidate's life total reads the team's
         // shared total in a team format (off-team it is the candidate's own
@@ -1165,6 +1169,18 @@ pub(crate) fn candidate_player_scalar_with_state(
             };
             Some(crate::game::arithmetic::usize_to_i32_saturating(len))
         }
+        // CR 601.2i: spells the candidate has cast this turn ("an opponent cast
+        // three or more spells this turn").
+        QuantityRef::SpellsCast {
+            filter: None,
+            window: TurnWindow::ThisTurn,
+            ..
+        } => Some(crate::game::arithmetic::usize_to_i32_saturating(
+            state
+                .spells_cast_this_turn_by_player
+                .get(&candidate.id)
+                .map_or(0, |casts| casts.len()),
+        )),
         QuantityRef::BattlefieldEntriesThisTurn { filter, .. } => {
             Some(crate::game::arithmetic::usize_to_i32_saturating(
                 state
@@ -7802,14 +7818,13 @@ fn bind_parent_chain_context(
     // CR 101.4b: only the scoped producer legs publish seat answers. A later
     // ordinary choice cannot inherit that authority from the parent.
     let child_table_quality_choice_seat = child.context.table_quality_choice_seat;
-    let child_table_quality_choice_team =
-        std::mem::take(&mut child.context.table_quality_choice_team);
+    let child_pending_team_seats = std::mem::take(&mut child.context.pending_team_seats);
     let copy_result = child.context.forwarded_result_context.take();
     child.context = parent.context.clone();
     if child.effect.specified_copy_target() == Some(CopyTargetReferent::LastCreated) {
         child.context.forwarded_result_context = copy_result;
     }
-    child.context.table_quality_choice_team = child_table_quality_choice_team;
+    child.context.pending_team_seats = child_pending_team_seats;
     child.context.table_quality_choice_seat = child_table_quality_choice_seat;
     child.context.revealed_cards_by_player = child_revealed_cards_by_player;
     // Unscoped handoffs can lead into an already-bound player iteration.
@@ -8231,6 +8246,7 @@ pub(super) fn waits_for_instruction_choice(waiting_for: &WaitingFor) -> bool {
             ..
         }
         | WaitingFor::PairChoice { .. }
+        | WaitingFor::AuctionBid { .. }
         // CR 608.2c: the "if you win" rider reads the result after the contest settles.
         | WaitingFor::PhysicalContest { .. }
         | WaitingFor::TimeTravelChoice { .. }
@@ -8404,16 +8420,21 @@ pub(crate) fn waits_for_resolution_choice(waiting_for: &WaitingFor) -> bool {
 }
 
 /// CR 601.2a-h: the object of the spell whose casting is in progress, if any —
-/// its face election (`ModalFaceChoice`, before any `PendingCast` exists), or
-/// the announcement held by any live `PendingCastOwner`.
+/// its face election (`ModalFaceChoice`) or the prototype choice of a cast made
+/// during a resolution, before any `PendingCast` exists, or the announcement
+/// held by any live `PendingCastOwner`.
 fn spell_cast_in_flight(state: &GameState) -> Option<ObjectId> {
     match &state.waiting_for {
         WaitingFor::ModalFaceChoice { object_id, .. } => Some(*object_id),
-        _ => state
-            .live_pending_cast_owners()
-            .first()
-            .and_then(|owner| state.pending_cast_at(*owner))
-            .map(|pending| pending.object_id),
+        prompt => crate::game::casting::resolution_owned_election_permission(state, prompt)
+            .map(|(object_id, _)| object_id)
+            .or_else(|| {
+                state
+                    .live_pending_cast_owners()
+                    .first()
+                    .and_then(|owner| state.pending_cast_at(*owner))
+                    .map(|pending| pending.object_id)
+            }),
     }
 }
 
@@ -8758,6 +8779,7 @@ fn effect_enters_battlefield(effect: &Effect) -> bool {
         | Effect::LoseAllPlayerCounters { .. }
         | Effect::ExileFromTopUntil { .. }
         | Effect::Discover { .. }
+        | Effect::BidLife { .. }
         | Effect::PhysicalContest { .. }
         | Effect::Heist { .. }
         | Effect::HeistExile
@@ -9426,6 +9448,7 @@ impl MovedObjectsSource {
             | Effect::ExileFromTopUntil { .. }
             | Effect::RevealUntil { .. }
             | Effect::Discover { .. }
+            | Effect::BidLife { .. }
             | Effect::PhysicalContest { .. }
             | Effect::Heist { .. }
             | Effect::HeistExile
@@ -9916,6 +9939,7 @@ fn effect_may_name_moved_objects(effect: &Effect, source: MovedObjectsSource) ->
         | Effect::ExileFromTopUntil { .. }
         | Effect::RevealUntil { .. }
         | Effect::Discover { .. }
+        | Effect::BidLife { .. }
         | Effect::PhysicalContest { .. }
         | Effect::Heist { .. }
         | Effect::HeistExile
@@ -10357,6 +10381,7 @@ fn node_with_entry_modifications(
         | Effect::PayCost { .. }
         | Effect::PhaseIn { .. }
         | Effect::PhaseOut { .. }
+        | Effect::BidLife { .. }
         | Effect::PhysicalContest { .. }
         | Effect::Planeswalk
         | Effect::Populate
@@ -12973,6 +12998,7 @@ fn audit_later_instruction(effect: &Effect) -> LaterInstructionAudit<'_> {
         | Effect::ExileFromTopUntil { .. }
         | Effect::RevealUntil { .. }
         | Effect::Discover { .. }
+        | Effect::BidLife { .. }
         | Effect::PhysicalContest { .. }
         | Effect::Heist { .. }
         | Effect::HeistExile
@@ -13683,6 +13709,7 @@ fn effect_fields_read_filter_population(
                 candidate_filter,
                 outcome_template: _,
             } => has_filter(candidate_filter),
+            VoteSubject::Players { candidates } => has_player(candidates),
             VoteSubject::Named => false,
         },
         Effect::BecomeCopy {
@@ -14198,6 +14225,7 @@ fn effect_fields_read_filter_population(
                     .is_some_and(|(filter, _)| has_filter(filter))
         }
         Effect::Discover { player, .. } => has_filter(player),
+        Effect::BidLife { bidders, .. } => has_player(bidders),
         Effect::PhysicalContest { contestant, .. } => has_filter(contestant),
         Effect::Heist { target, .. } => has_filter(target),
         Effect::PutAtLibraryPosition {
@@ -18881,6 +18909,9 @@ fn resolve_effect_node(
                 },
             })
         }
+        Effect::BidLife { bidders, opening } => {
+            auction::resolve(state, ability, bidders, *opening, events)
+        }
         Effect::Clash => {
             let clash = clash::resolve(state, ability, events)?;
             Ok(finish_clash_resolution(state, ability, clash))
@@ -19097,6 +19128,9 @@ fn resolve_legacy_effect(
         Effect::EndTheTurn => end_the_turn::resolve(state, ability, events),
         Effect::EndCombatPhase => end_combat_phase::resolve(state, ability, events),
         Effect::Populate => populate::resolve(state, ability, events),
+        Effect::BidLife { .. } => {
+            unreachable!("native auction dispatch precedes the legacy adapter")
+        }
         Effect::Clash => unreachable!("native Clash dispatch precedes the legacy adapter"),
         Effect::DealDamage { .. }
         | Effect::DamageAll { .. }
@@ -19902,15 +19936,44 @@ pub(crate) fn rebind_open_resolution_object_choice_to_live_controller(
     if matches!(chain.effect, Effect::PutCounter { .. }) && chain.scoped_player.is_some() {
         return None;
     }
-    rebind_parked_ability_to_live_controller(state, |state| {
-        Some(
-            state
-                .active_ability_continuation_frame_mut()?
-                .pending
-                .chain
-                .as_mut(),
+    rebind_parked_ability_to_live_controller(state, active_choice_chain_mut)
+}
+
+fn active_choice_chain_mut(state: &mut GameState) -> Option<&mut ResolvedAbility> {
+    Some(
+        state
+            .active_ability_continuation_frame_mut()?
+            .pending
+            .chain
+            .as_mut(),
+    )
+}
+
+/// CR 800.4a + CR 109.5: transfer the remaining private decision only
+/// when the same spell survives on the stack under a living controller.
+pub(crate) fn rebind_private_hand_placement(
+    state: &mut GameState,
+    previous: PlayerId,
+) -> Option<(PlayerId, Option<PlayerId>)> {
+    let chain = &state.active_ability_continuation_frame()?.pending.chain;
+    if state.private_look_player != Some(previous)
+        || chain.controller != previous
+        || !matches!(
+            chain.effect,
+            Effect::PutAtLibraryPosition {
+                position: LibraryPosition::Top,
+                target: TargetFilter::ParentTarget,
+                arranger: None | Some(TargetFilter::Controller),
+                ..
+            }
         )
-    })
+        || !super::stack::resolving_spell_is_still_on_the_stack(state, chain.source_id)
+    {
+        return None;
+    }
+    let ordered = reveal_hand::controller_arranges_hand_pick(&chain.effect);
+    let chooser = rebind_departed_controllers_instructions(state)?;
+    Some((chooser, ordered.then_some(chooser)))
 }
 
 /// CR 109.5 + CR 608.2c + CR 800.4a: the remaining instructions of a spell whose
@@ -19934,14 +19997,32 @@ pub(crate) fn rebind_departed_controllers_instructions(state: &mut GameState) ->
     {
         return None;
     }
+    rebind_parked_ability_to_live_controller(state, active_choice_chain_mut)
+}
+
+/// CR 109.5 + CR 800.4a: an open "you may cast" of a resolving spell whose recorded
+/// controller has left the game is made to the player who controls the spell now.
+/// Rebinds the parked offer and returns that player. `None` in the cases
+/// [`rebind_departed_controllers_instructions`] leaves alone, and for any other "you
+/// may" (its options were gathered for the departed player).
+pub(crate) fn rebind_departed_controllers_cast_offer(state: &mut GameState) -> Option<PlayerId> {
+    let entry = state
+        .resolving_stack_entry
+        .as_ref()
+        .filter(|entry| matches!(entry.kind, StackEntryKind::Spell { .. }))?;
+    let live = crate::game::stack::resolving_object_controller(state, entry);
+    let frame = state.active_optional_effect_frame()?;
+    if frame.ability.source_id != entry.source_id
+        || !matches!(frame.ability.effect, Effect::CastFromZone { .. })
+        || frame.ability.scoped_player.is_some()
+        || frame.parked_poll.is_some()
+        || crate::game::players::is_alive(state, frame.ability.controller)
+        || !crate::game::players::is_alive(state, live)
+    {
+        return None;
+    }
     rebind_parked_ability_to_live_controller(state, |state| {
-        Some(
-            state
-                .active_ability_continuation_frame_mut()?
-                .pending
-                .chain
-                .as_mut(),
-        )
+        Some(state.active_optional_effect_frame_mut()?.ability.as_mut())
     })
 }
 
@@ -20289,7 +20370,7 @@ fn ability_or_branch_references_tracked_set(ability: &ResolvedAbility) -> bool {
     node_or_branch_references_tracked_set(ability, ParentAnaphor::NamesPublisher)
 }
 
-fn node_consumes_tracked_set(ability: &ResolvedAbility) -> bool {
+fn implicitly_consumes_tracked_set(ability: &ResolvedAbility) -> bool {
     matches!(
         &ability.effect,
         Effect::CreateDelayedTrigger {
@@ -20297,6 +20378,10 @@ fn node_consumes_tracked_set(ability: &ResolvedAbility) -> bool {
             ..
         } | Effect::ChooseFromZone { .. }
     ) || roll_die::table_reads_incoming_set(&ability.effect)
+}
+
+fn node_consumes_tracked_set(ability: &ResolvedAbility) -> bool {
+    implicitly_consumes_tracked_set(ability)
         || ability_node_references_tracked_set(ability)
         // CR 608.2c: `repeat_for` is a loop-count quantity on the
         // ResolvedAbility, not inside Effect — e.g. "for each nonland card
@@ -20370,6 +20455,20 @@ fn node_or_branch_references_tracked_set(
 /// accessor hides is seen only if it has its own arm below, and not every such
 /// effect has one (`DamageAll`, `DestroyAll` and `GainControlAll` do not).
 fn effect_references_tracked_set(effect: &Effect) -> bool {
+    effect_reads_inputs(
+        effect,
+        quantity_expr_references_tracked_set,
+        filter_consumes_tracked_set,
+        filter_references_tracked_set,
+    )
+}
+
+fn effect_reads_inputs(
+    effect: &Effect,
+    reads_quantity: impl Fn(&QuantityExpr) -> bool + Copy,
+    reads_filter: impl Fn(&TargetFilter) -> bool + Copy,
+    reads_population: impl Fn(&TargetFilter) -> bool,
+) -> bool {
     // Quantity positions — `Effect::for_each_quantity_expr` is the exhaustive
     // authority over EVERY `QuantityExpr` an effect carries, including the
     // secondary slots that `count_expr()` (the primary count/amount accessor)
@@ -20398,7 +20497,7 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
     // `ability_or_branch_references_tracked_set` — Seasoned Pyromancer, #740.)
     let mut has_quantity_hit = false;
     effect.for_each_quantity_expr(&mut |qty| {
-        has_quantity_hit |= quantity_expr_references_tracked_set(qty);
+        has_quantity_hit |= reads_quantity(qty);
     });
     if has_quantity_hit {
         return true;
@@ -20406,13 +20505,13 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
 
     // Filter positions — the effect's primary target filter may be TrackedSet.
     if let Some(filter) = effect.target_filter() {
-        if filter_consumes_tracked_set(filter) {
+        if reads_filter(filter) {
             return true;
         }
     }
     // A resolution selection consumes its filter without announcing a target.
     if let Effect::ChooseObjectsIntoTrackedSet { filter, .. } = effect {
-        if filter_consumes_tracked_set(filter) {
+        if reads_filter(filter) {
             return true;
         }
     }
@@ -20422,7 +20521,7 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
         // "exile the rest" uses `Not(InTrackedSet)` inside its typed filter;
         // the search choice must publish its chosen set before this effect
         // resolves or that complement would include the chosen cards too.
-        if filter_consumes_tracked_set(target) {
+        if reads_filter(target) {
             return true;
         }
     }
@@ -20431,17 +20530,17 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
     // itself; publishing for its shared-type filter would then put counters on
     // creatures that share a type with it.
     if let Effect::PutCounterAll { target, .. } = effect {
-        if filter_references_tracked_set(target) {
+        if reads_population(target) {
             return true;
         }
     }
     if let Effect::SearchLibrary { filter, .. } = effect {
-        if filter_consumes_tracked_set(filter) {
+        if reads_filter(filter) {
             return true;
         }
     }
     if let Effect::GoadAll { target } = effect {
-        if filter_consumes_tracked_set(target) {
+        if reads_filter(target) {
             return true;
         }
     }
@@ -20450,7 +20549,7 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
     // without this arm the producer never publishes (Rhystic Shield, Savage
     // Offensive).
     if let Effect::PumpAll { target, .. } = effect {
-        if filter_consumes_tracked_set(target) {
+        if reads_filter(target) {
             return true;
         }
     }
@@ -20468,7 +20567,7 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
         // sentinel would stay bound to the exile-batch set, and `Not` over the
         // batch would empty the window (Plargg and Nassari's cast offer
         // silently skipped).
-        if filter_consumes_tracked_set(filter) {
+        if reads_filter(filter) {
             return true;
         }
     }
@@ -20478,7 +20577,7 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
         ..
     } = effect
     {
-        if filter_consumes_tracked_set(target) {
+        if reads_filter(target) {
             return true;
         }
     }
@@ -20489,7 +20588,7 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
     // the sources resolve to nothing. A typed source population whose
     // properties read the set consumes it the same way.
     if let Effect::EachSourceDealsDamage { sources, .. } = effect {
-        if filter_consumes_tracked_set(sources) {
+        if reads_filter(sources) {
             return true;
         }
     }
@@ -20498,7 +20597,7 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
     // not spell/ability targets). Inspect directly so "the rest" / "those
     // cards" sub-abilities chained off exile-all effects still record the set.
     if let Effect::GrantCastingPermission { target, .. } = effect {
-        if filter_consumes_tracked_set(target) {
+        if reads_filter(target) {
             return true;
         }
     }
@@ -20507,7 +20606,7 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
     // sources). Sin, Spira's Punishment — random exile publishes the set for
     // the chained copy.
     if let Effect::CopyTokenOf { target, .. } = effect {
-        if filter_consumes_tracked_set(target) {
+        if reads_filter(target) {
             return true;
         }
     }
@@ -20524,15 +20623,12 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
         // equal to the number of cards exiled this way") is read as the effect
         // is applied, so the instruction above must have recorded its set.
         if static_abilities.iter().any(|static_def| {
-            static_def
-                .affected
-                .as_ref()
-                .is_some_and(filter_consumes_tracked_set)
+            static_def.affected.as_ref().is_some_and(reads_filter)
                 || static_def
                     .modifications
                     .iter()
                     .filter_map(crate::game::quantity::continuous_modification_dynamic_quantity)
-                    .any(quantity_expr_references_tracked_set)
+                    .any(reads_quantity)
         }) {
             return true;
         }
@@ -20550,7 +20646,7 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
         ..
     } = effect
     {
-        if filter_consumes_tracked_set(target) {
+        if reads_filter(target) {
             return true;
         }
     }
@@ -20560,7 +20656,7 @@ fn effect_references_tracked_set(effect: &Effect) -> bool {
     // leave the battlefield, exile them instead") still consumes the producer's
     // set. An exact damage rider uses the instruction result instead.
     if let Effect::AddTargetReplacement { target, .. } = effect {
-        if target.filter().is_some_and(filter_consumes_tracked_set) {
+        if target.filter().is_some_and(reads_filter) {
             return true;
         }
     }
@@ -20642,8 +20738,10 @@ fn definition_references_tracked_set(def: &AbilityDefinition) -> bool {
             .is_some_and(definition_references_tracked_set)
 }
 
-/// CR 608.2c: Does a [`CardTypeSetSource`] population read the chain's tracked
-/// object set, at any depth of its `AnyOf` union?
+/// CR 608.2c: Does this quantity itself count the chain's tracked object set —
+/// its size, or a [`CardTypeSetSource`] population that holds the set at any
+/// depth of its `AnyOf` union — with a cause that `accepts` takes? Filters
+/// nested in the quantity are the grammar walk's to visit.
 ///
 /// The single authority for the tracked-set dependency on the population axis.
 /// A direct-only `TrackedSet { .. }` match misses a tracked set nested inside an
@@ -20652,11 +20750,24 @@ fn definition_references_tracked_set(def: &AbilityDefinition) -> bool {
 /// bounded walker as every other union consumer; an incomplete walk is
 /// conservatively reported as a dependency so a truncated source still forces
 /// publication rather than silently under-counting.
-fn card_type_set_source_references_tracked_set(source: &CardTypeSetSource) -> bool {
+fn quantity_reads_tracked_population(
+    qty: &QuantityRef,
+    accepts: fn(Option<ThisWayCause>) -> bool,
+) -> bool {
+    let source = match qty {
+        QuantityRef::TrackedSetSize => return accepts(None),
+        QuantityRef::FilteredTrackedSetSize { caused_by, .. } => return accepts(*caused_by),
+        QuantityRef::DistinctCardTypes { source }
+        | QuantityRef::SharedCardTypes { source }
+        | QuantityRef::DistinctSubtypes { source, .. }
+        | QuantityRef::DistinctColorsAmong { source } => source,
+        QuantityRef::PropertyAggregate(aggregate) => aggregate.source(),
+        _ => return false,
+    };
     let mut found = false;
     let complete =
         source.try_for_each_member(crate::types::ability::UNION_DEPTH_BUDGET, &mut |leaf| {
-            found |= matches!(leaf, CardTypeSetSource::TrackedSet { .. });
+            found |= matches!(leaf, CardTypeSetSource::TrackedSet { caused_by, .. } if accepts(*caused_by));
         });
     found || !complete
 }
@@ -20671,17 +20782,13 @@ fn card_type_set_source_references_tracked_set(source: &CardTypeSetSource) -> bo
 /// a future variant could join silently.
 fn quantity_ref_references_tracked_set(qty: &QuantityRef) -> bool {
     match qty {
-        QuantityRef::TrackedSetSize | QuantityRef::FilteredTrackedSetSize { .. } => true,
-        // Characteristic-set quantities can nest a tracked set in their source.
-        QuantityRef::DistinctCardTypes { source }
-        | QuantityRef::SharedCardTypes { source }
-        | QuantityRef::DistinctSubtypes { source, .. }
-        | QuantityRef::DistinctColorsAmong { source } => {
-            card_type_set_source_references_tracked_set(source)
-        }
-        QuantityRef::PropertyAggregate(aggregate) => {
-            card_type_set_source_references_tracked_set(aggregate.source())
-        }
+        QuantityRef::TrackedSetSize
+        | QuantityRef::FilteredTrackedSetSize { .. }
+        | QuantityRef::DistinctCardTypes { .. }
+        | QuantityRef::SharedCardTypes { .. }
+        | QuantityRef::DistinctSubtypes { .. }
+        | QuantityRef::DistinctColorsAmong { .. }
+        | QuantityRef::PropertyAggregate(_) => quantity_reads_tracked_population(qty, |_| true),
         // PlayerCount nests a PlayerFilter that can reference the tracked set.
         QuantityRef::PlayerCount { filter } => player_filter_references_tracked_set(filter),
         other => crate::types::ability::quantity_ref_grammar_any(
@@ -20700,17 +20807,37 @@ fn quantity_ref_references_tracked_set(qty: &QuantityRef) -> bool {
 fn filter_grammar_node_consumes_tracked_set(
     node: crate::types::ability::FilterGrammarNode<'_>,
 ) -> bool {
+    filter_node_reads_set(node, |_| true)
+}
+
+/// CR 608.2c: [`filter_grammar_node_consumes_tracked_set`] for the causes that
+/// `accepts` takes. Looks at this node and its scalar operands only; the grammar
+/// walk visits what is nested in it.
+fn filter_node_reads_set(
+    node: crate::types::ability::FilterGrammarNode<'_>,
+    accepts: fn(Option<ThisWayCause>) -> bool,
+) -> bool {
+    use crate::types::ability::{FilterGrammarNode, FilterProp};
+    let reads = |expr: &QuantityExpr| {
+        expr.any_ref(&mut |qty| quantity_reads_tracked_population(qty, accepts))
+    };
     match node {
-        crate::types::ability::FilterGrammarNode::Filter(filter) => {
-            filter_references_tracked_set(filter)
+        FilterGrammarNode::Filter(TargetFilter::TrackedSet { .. })
+        | FilterGrammarNode::Prop(FilterProp::InTrackedSet { .. }) => accepts(None),
+        FilterGrammarNode::Filter(TargetFilter::TrackedSetFiltered { caused_by, .. })
+        | FilterGrammarNode::Player(PlayerFilter::TrackedSetPossessor { caused_by, .. }) => {
+            accepts(*caused_by)
         }
-        crate::types::ability::FilterGrammarNode::Prop(prop) => {
-            filter_prop_references_tracked_membership(prop)
-                || filter_prop_references_tracked_quantity(prop)
+        FilterGrammarNode::Player(PlayerFilter::PlayerAttribute { attr, value, .. }) => {
+            quantity_reads_tracked_population(attr, accepts) || reads(value)
         }
-        crate::types::ability::FilterGrammarNode::Player(filter) => {
-            player_filter_references_tracked_set(filter)
-        }
+        FilterGrammarNode::Player(PlayerFilter::ControlsCount { count, .. }) => reads(count),
+        FilterGrammarNode::Prop(
+            FilterProp::Counters { count, .. }
+            | FilterProp::Cmc { value: count, .. }
+            | FilterProp::PtComparison { value: count, .. },
+        ) => reads(count),
+        _ => false,
     }
 }
 
@@ -20828,43 +20955,6 @@ fn filter_references_tracked_set(filter: &TargetFilter) -> bool {
         TargetFilter::Not { filter } => filter_references_tracked_set(filter),
         TargetFilter::Or { filters } | TargetFilter::And { filters } => {
             filters.iter().any(filter_references_tracked_set)
-        }
-        _ => false,
-    }
-}
-
-/// CR 608.2c: Membership predicates at the property boundary — a bare
-/// `InTrackedSet`, or one nested under `Not` ("the other cards") / `AnyOf`.
-fn filter_prop_references_tracked_membership(prop: &crate::types::ability::FilterProp) -> bool {
-    match prop {
-        crate::types::ability::FilterProp::InTrackedSet { .. } => true,
-        crate::types::ability::FilterProp::AnyOf { props } => {
-            props.iter().any(filter_prop_references_tracked_membership)
-        }
-        crate::types::ability::FilterProp::Not { prop } => {
-            filter_prop_references_tracked_membership(prop)
-        }
-        _ => false,
-    }
-}
-
-/// CR 608.2c: Dynamic `Counters`, `Cmc`, and `PtComparison` values are all
-/// quantity-bearing search properties. Keep their tracked-set detection at the
-/// property boundary so a parent producer publishes its set for every axis.
-fn filter_prop_references_tracked_quantity(prop: &crate::types::ability::FilterProp) -> bool {
-    match prop {
-        crate::types::ability::FilterProp::Counters { count, .. } => {
-            quantity_expr_references_tracked_set(count)
-        }
-        crate::types::ability::FilterProp::Cmc { value, .. }
-        | crate::types::ability::FilterProp::PtComparison { value, .. } => {
-            quantity_expr_references_tracked_set(value)
-        }
-        crate::types::ability::FilterProp::AnyOf { props } => {
-            props.iter().any(filter_prop_references_tracked_quantity)
-        }
-        crate::types::ability::FilterProp::Not { prop } => {
-            filter_prop_references_tracked_quantity(prop)
         }
         _ => false,
     }
@@ -23845,6 +23935,7 @@ fn drive_empty_reciprocal_producer(
                 purpose: ZoneOpponentChooserPurpose::BindReciprocalConsume,
                 outside_game_subset: None,
                 suspended_vote: None,
+                suspended_auction: None,
             });
             return Ok(Some(ResolutionProgress::Waiting));
         }
@@ -25160,7 +25251,7 @@ fn is_mandatory_direct_zone_pick(effect: &Effect) -> bool {
 }
 
 /// The instruction-level arms of [`OptionalFeasibility::optional_effect_is_infeasible`].
-fn optional_instruction_is_infeasible(
+pub(crate) fn optional_instruction_is_infeasible(
     state: &GameState,
     ability: &ResolvedAbility,
     pending: Option<&crate::types::game_state::StackEntry>,
@@ -34471,9 +34562,7 @@ fn resolve_chain_body(
         return Ok(ResolutionProgress::Complete);
     }
 
-    if let Some(prompt) =
-        choose::table_quality_team_order_prompt(state, &ability.context.table_quality_choice_team)
-    {
+    if let Some(prompt) = choose::scoped_team_order_prompt(state, ability) {
         append_to_pending_continuation(state, Some(Box::new(ability.clone())));
         super::public_state::sync_waiting_for(state, &prompt);
         return Ok(ResolutionProgress::Waiting);
@@ -34921,7 +35010,7 @@ fn resolve_chain_body(
         let table_quality_choice = (*scope == PlayerFilter::All)
             .then(|| choose::per_player_quality_choice(ability))
             .flatten();
-        let quality_groups = if table_quality_choice.is_some()
+        let mut order_groups = if table_quality_choice.is_some()
             && state.format_config.topology().has_shared_team_turns()
         {
             let anchor = crate::game::players::explicit_apnap_anchor(
@@ -34936,12 +35025,12 @@ fn resolve_chain_body(
         } else {
             Vec::new()
         };
-        let apnap = if quality_groups.is_empty() {
+        let apnap = if order_groups.is_empty() {
             crate::game::players::apnap_order_from(state, ability.starting_with.clone(), controller)
         } else {
-            quality_groups.iter().flatten().copied().collect()
+            order_groups.iter().flatten().copied().collect()
         };
-        let matching_players = player_scope_members(state, scope, ability, apnap);
+        let mut matching_players = player_scope_members(state, scope, ability, apnap);
         if let Some(choice_type) = table_quality_choice {
             choose::clear_player_quality_choices(state, Some(choice_type));
         }
@@ -35310,6 +35399,13 @@ fn resolve_chain_body(
                 SimultaneousTokenOutcome::NotApplicable => {}
             }
         }
+        let draws = draw::plan_team_draws(
+            state,
+            &scoped_template,
+            after_scope.as_deref(),
+            &mut matching_players,
+            &mut order_groups,
+        );
         // When the compound path completed, the legs below are skipped via an
         // empty seat list (the shared clause publication below still runs
         // over the compound span). This keeps the legacy loop untouched.
@@ -35321,9 +35417,15 @@ fn resolve_chain_body(
         let bind_seat = |seat| {
             let mut leg = bind_scoped_seat(&scoped_template, controller, seat);
             leg.context.table_quality_choice_seat = table_quality_choice.map(|_| seat);
-            // CR 805.6: each group's first leg opens the team-order prompt
-            // before any teammate receives a quality prompt.
-            leg.context.table_quality_choice_team = quality_groups
+            if let Effect::Draw { count, .. } = &mut leg.effect {
+                if let Some(draw) = draws.iter().find(|draw| draw.player == seat) {
+                    *count = QuantityExpr::Fixed {
+                        value: draw.count as i32,
+                    };
+                }
+            }
+            // CR 805.6: only the first leg asks the team to choose.
+            leg.context.pending_team_seats = order_groups
                 .iter()
                 .find(|group| group.len() > 1 && group.first() == Some(&seat))
                 .cloned()
@@ -39449,7 +39551,9 @@ fn resolve_chain_body(
         // CR 118.12 + CR 608.2c: a paused PayCost resolver installs the full
         // remaining-cost continuation itself so later sub-costs stay before
         // the original rider after the choice resolves.
-        if continuation_installed_by_this_effect && matches!(ability.effect, Effect::PayCost { .. })
+        // A vote also parks its own tail, even when a team orders voters first.
+        if continuation_installed_by_this_effect
+            && matches!(ability.effect, Effect::PayCost { .. } | Effect::Vote { .. })
         {
             return Ok(progress);
         }
@@ -93387,7 +93491,7 @@ mod saturating_amount_tests {
 mod last_turn_candidate_scalar_tests {
     use super::*;
     use crate::types::ability::{CountScope, TypedFilter};
-    use crate::types::game_state::GameState;
+    use crate::types::game_state::{GameState, SpellCastRecord};
 
     fn spells(filter: Option<TargetFilter>, window: TurnWindow) -> QuantityRef {
         QuantityRef::SpellsCast {
@@ -93398,12 +93502,12 @@ mod last_turn_candidate_scalar_tests {
     }
 
     /// CR 601.2i + CR 603.4: the per-candidate reader behind
-    /// `PlayerFilter::PlayerAttribute` answers the unfiltered last-turn spell count off each
-    /// candidate's own snapshot (Gatstaf Howler: "a player cast two or more spells last turn")
-    /// and fails closed (`None`) for every spell attr it cannot answer: a last-turn count with a
-    /// spell filter (no per-spell data survives the turn boundary) and any this-turn count.
+    /// `PlayerFilter::PlayerAttribute` answers each candidate's own unfiltered spell count, from
+    /// the last-turn snapshot (Gatstaf Howler: "a player cast two or more spells last turn") or
+    /// this turn's cast ledger (Mindbreak Trap: "an opponent cast three or more spells this
+    /// turn"), and fails closed (`None`) for a count with a spell filter over either window.
     #[test]
-    fn candidate_reads_each_players_last_turn_spell_snapshot_and_fails_closed_otherwise() {
+    fn candidate_reads_each_players_spell_count_and_fails_closed_on_a_filter() {
         let mut state = GameState::new_two_player(3);
         state.players[0].spells_cast_last_turn = 2;
         state.players[1].spells_cast_last_turn = 0;
@@ -93411,17 +93515,22 @@ mod last_turn_candidate_scalar_tests {
         assert_eq!(candidate_player_scalar(&state.players[0], &attr), Some(2));
         assert_eq!(candidate_player_scalar(&state.players[1], &attr), Some(0));
         assert!(candidate_scalar_reads_spell_attr(&attr));
-        for unreadable in [
-            spells(
-                Some(TargetFilter::Typed(TypedFilter::creature())),
-                TurnWindow::LastTurn,
-            ),
-            spells(None, TurnWindow::ThisTurn),
-        ] {
-            assert_eq!(
-                candidate_player_scalar(&state.players[0], &unreadable),
-                None
-            );
+
+        let casts = crate::im::Vector::from(vec![SpellCastRecord::default(); 3]);
+        state
+            .spells_cast_this_turn_by_player
+            .insert(PlayerId(1), casts);
+        let read = |seat: usize, attr: &QuantityRef| {
+            candidate_player_scalar_with_state(&state, &state.players[seat], PlayerId(0), attr)
+        };
+        let attr = spells(None, TurnWindow::ThisTurn);
+        assert_eq!(read(0, &attr), Some(0));
+        assert_eq!(read(1, &attr), Some(3));
+        assert!(candidate_scalar_reads_spell_attr(&attr));
+
+        for window in [TurnWindow::ThisTurn, TurnWindow::LastTurn] {
+            let unreadable = spells(Some(TargetFilter::Typed(TypedFilter::creature())), window);
+            assert_eq!(read(1, &unreadable), None);
             assert!(!candidate_scalar_reads_spell_attr(&unreadable));
         }
     }

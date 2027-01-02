@@ -10352,6 +10352,7 @@ fn spend_locked_spell_mana(
         pending.object_id,
         &pending.cost,
         phyrexian_choices,
+        pending.assist_state.helper_mana(),
         events,
     )?;
     match payment {
@@ -23722,6 +23723,12 @@ pub(super) fn pay_and_push_with_lock(
     };
     let cost = &locked_cost;
 
+    let mut pending = probe;
+    pending.cost.clone_from(cost);
+    if let Some(waiting_for) = announce_life_under_minimum(state, player, &pending, events) {
+        return waiting_for;
+    }
+
     // CR 702.180a/b: Harmonize — offer optional creature tap to reduce generic mana cost.
     // CR 601.2b: Creature chosen and tapped as part of cost payment step.
     // CR 302.6: Summoning sickness does not restrict tapping for costs.
@@ -23787,6 +23794,146 @@ pub(super) fn pay_and_push_with_lock(
         lock,
         events,
     )
+}
+
+/// CR 601.2b + CR 601.2f: A minimum (Trinisphere) counts mana only, so the player announces which
+/// Phyrexian symbols life pays before the total of `pending` is determined. `None` where life is
+/// chosen during the payment.
+fn announce_life_under_minimum(
+    state: &mut GameState,
+    player: PlayerId,
+    pending: &PendingCast,
+    events: &mut Vec<GameEvent>,
+) -> Option<Result<WaitingFor, EngineError>> {
+    let counts = with_payment_root(state, Some(pending), |state| {
+        life_counts_to_announce(state, player, pending)
+    })?;
+    if counts.is_empty() {
+        let refused = EngineError::ActionNotAllowed("Cannot pay mana cost".to_string());
+        return Some(Err(refused));
+    }
+    if counts == [0] {
+        let pending = pending.clone();
+        return Some(pay_with_life_announced(state, player, pending, 0, events));
+    }
+    // The symbols are all the same, so the first ones are those that life pays.
+    let mut shards = mana_payment::native_phyrexian_announcement_options(&pending.cost);
+    for (nth, shard) in shards.iter_mut().enumerate() {
+        use crate::types::game_state::ShardOptions;
+        shard.options = if counts.iter().all(|&count| count > nth) {
+            ShardOptions::LifeOnly
+        } else if counts.iter().any(|&count| count > nth) {
+            ShardOptions::ManaOrLife
+        } else {
+            ShardOptions::ManaOnly
+        };
+    }
+    state.pending_cast = Some(Box::new(pending.clone()));
+    Some(Ok(WaitingFor::PhyrexianPayment {
+        player,
+        spell_object: pending.object_id,
+        shards,
+    }))
+}
+
+/// [`super::casting::life_counts_under_minimum`] for `pending`, whose cost is locked.
+pub(super) fn life_counts_to_announce(
+    state: &GameState,
+    player: PlayerId,
+    pending: &PendingCast,
+) -> Option<Vec<usize>> {
+    let (spell_id, variant) = (pending.object_id, pending.casting_variant);
+    let payable = |scratch: &GameState, total: &ManaCost| {
+        let tap_payment = available_tap_payment(scratch, player, spell_id, variant);
+        // First without the minimum, for which the planner would search again.
+        super::casting::can_pay_cost_after_auto_tap(scratch, player, spell_id, total)
+            || payment_planner_accepts(scratch, player, pending, total, tap_payment)
+    };
+    let costs = pending.unpaid_spell_costs.iter().map(|leg| Some(&leg.cost));
+    let other_life = committed_life_of(state, player, spell_id, costs);
+    let cost = &pending.cost;
+    super::casting::life_counts_under_minimum(
+        state, player, spell_id, cost, other_life, false, payable,
+    )
+}
+
+/// Whether [`announce_life_under_minimum`] asks the prompt that the pending cast is paused at.
+fn announces_life_under_minimum(state: &GameState, player: PlayerId) -> bool {
+    state.pending_cast.as_deref().is_some_and(|pending| {
+        let (spell_id, cost) = (pending.object_id, &pending.cost);
+        super::casting::life_payments_under_minimum(state, player, spell_id, cost).is_some()
+    })
+}
+
+/// CR 601.2f-h: Continue the cast whose player has announced to pay `by_life` Phyrexian symbols
+/// with life. The total is mana, and that life waits with it for the end of the mana window.
+fn pay_with_life_announced(
+    state: &mut GameState,
+    player: PlayerId,
+    mut pending: PendingCast,
+    by_life: usize,
+    events: &mut Vec<GameEvent>,
+) -> Result<WaitingFor, EngineError> {
+    let spell_id = pending.object_id;
+    pending.cost =
+        super::casting::total_with_life_announced(state, player, spell_id, &pending.cost, by_life);
+    // The total is final: nothing recomputes it from the cost with its Phyrexian symbols.
+    pending.base_cost = None;
+    pending.accepted_cost_reductions.clear();
+    let life_for_a_symbol = UnpaidSpellCost {
+        origin: AdditionalCostOrigin::Other,
+        cost: AbilityCost::PayLife {
+            amount: QuantityExpr::Fixed { value: 2 },
+        },
+        source: SpellCostSource::Other,
+    };
+    let announced = std::iter::repeat_n(life_for_a_symbol, by_life);
+    pending.unpaid_spell_costs.extend(announced);
+    // CR 601.2g: the prompt is answered, and mana abilities can be activated.
+    state.set_waiting_for(WaitingFor::Priority { player });
+    if pending.payment_mode != CastPaymentMode::Manual {
+        if by_life > 0 {
+            // The offer chose the mode for less mana than the minimum. A source that is sacrificed
+            // may be needed now, and the player chooses that one.
+            let sources = mana_sources::activatable_mana_source_selections(state, player);
+            pending.payment_mode = super::casting::payment_mode_for_prepared_spell_cost(
+                state,
+                player,
+                spell_id,
+                &pending.cost,
+                &sources,
+            );
+        }
+        if !auto_payment_completes(state, player, &pending) {
+            pending.payment_mode = CastPaymentMode::Manual;
+        }
+    }
+    finish_pending_cost_or_cast(state, player, pending, events)
+}
+
+/// Whether the payment of `pending` completes as its mode starts it, or the player can complete it
+/// from there. Auto-tap can spend the mana that an ability needs, or the player's last life.
+fn auto_payment_completes(state: &GameState, player: PlayerId, pending: &PendingCast) -> bool {
+    let spell_id = pending.object_id;
+    let costs = || pending.unpaid_spell_costs.iter().map(|leg| Some(&leg.cost));
+    let life_of = |state: &GameState| committed_life_of(state, player, spell_id, costs());
+    let life_left = |state: &GameState| super::players::team_life_total(state, player);
+    let survives = || i64::from(life_left(state)) > i64::from(life_of(state));
+    let mut after = state.clone();
+    match finish_pending_cost_or_cast(&mut after, player, pending.clone(), &mut Vec::new()) {
+        Ok(WaitingFor::ManaPayment { .. } | WaitingFor::ManaSourceSelection { .. }) => {
+            use super::casting::{auto_tap_leaves_life, pay_by_hand, PaymentAnswer};
+            let life = life_of(&after) + u32::from(survives());
+            let bill = (pending.cost.clone(), life);
+            let mut answer = [PaymentAnswer::Open];
+            auto_tap_leaves_life(&after, player, spell_id, &bill) == Some(true) || {
+                pay_by_hand(&after, player, spell_id, &[bill], &mut answer, true);
+                answer == [PaymentAnswer::Payable]
+            }
+        }
+        Ok(_) => life_left(&after) > 0 || !survives(),
+        Err(_) => false,
+    }
 }
 
 /// Classifies the payment mode from effective keywords and eligible resources.
@@ -24738,6 +24885,8 @@ fn finalize_cast_with_phyrexian_choices_inner(
         stamp.fused_split_spell = casting_variant == CastingVariant::Fuse;
     });
 
+    let helper_mana =
+        deferred_life_resume_pending.map_or(0, |pending| pending.assist_state.helper_mana());
     if prepaid_actual_mana_spent.is_none() {
         let resume_at_resolution_depth = state.resolution_stack.len();
         match super::casting::pay_mana_cost_with_choices_and_resume(
@@ -24746,6 +24895,7 @@ fn finalize_cast_with_phyrexian_choices_inner(
             object_id,
             cost,
             phyrexian_choices,
+            helper_mana,
             mana_resume,
             events,
         )? {
@@ -24957,6 +25107,7 @@ fn finalize_cast_with_phyrexian_choices_inner(
             resume_pending
                 .linked_exile
                 .clone_from(&pending.linked_exile);
+            resume_pending.assist_state = pending.assist_state;
         }
         return finish_cost_object_moves(
             state,
@@ -24982,10 +25133,10 @@ fn finalize_cast_with_phyrexian_choices_inner(
         );
     }
 
-    // CR 700.14: Use payment's recorded amount; auto-tapped mana can be
-    // produced and spent between pool snapshots.
-    let actual_mana_spent =
-        prepaid_actual_mana_spent.unwrap_or_else(|| recorded_mana_spent_to_cast(state, object_id));
+    // CR 601.2h + CR 702.132a: the helper's mana was spent to cast the spell too.
+    let actual_mana_spent = recorded_mana_spent_to_cast(state, object_id);
+    // CR 700.14: only the caster's own mana counts toward the caster's expend.
+    let expended = actual_mana_spent.saturating_sub(helper_mana);
 
     // CR 603.4 + CR 903.8: `origin_zone` preserves the pre-announcement zone so
     // that "cast from hand/graveyard/exile" conditions evaluate correctly and
@@ -25914,17 +26065,17 @@ fn finalize_cast_with_phyrexian_choices_inner(
 
     // CR 700.14: Track cumulative mana spent on spells this turn for Expend triggers.
     // Uses actual mana deducted from pool (accounts for cost reduction, convoke, etc.).
-    if actual_mana_spent > 0 {
+    if expended > 0 {
         crate::game::ledger::record_turn_tally_by(
             state,
             crate::types::resolved_commands::ResolvedTurnTally::ManaSpentOnSpells { player },
-            actual_mana_spent,
+            expended,
         )
         .expect("mana-spent tally precondition is read from the live ledger");
         let new_cumulative = state.mana_spent_on_spells_this_turn[&player];
         events.push(GameEvent::ManaExpended {
             player_id: player,
-            amount_spent: actual_mana_spent,
+            amount_spent: expended,
             new_cumulative,
         });
     }
@@ -26247,7 +26398,6 @@ fn handle_resolution_cast_success(
             let candidates = crate::game::effects::free_cast_from_zones::eligible_candidates(
                 state,
                 &zones,
-                budget_left,
                 // CR 607.2a: the re-offer stays confined to THIS resolution's
                 // "exiled this way" batch (Plargg and Nassari) — see the
                 // window's `member_pool` docs; empty means no restriction.
@@ -26493,21 +26643,9 @@ fn handle_resolution_cast_rejection(
     // An aborted pre-payment cast must restore any swapped spell face (including
     // Adventure/Omen, which intentionally keep `modal_back_face == false`) and
     // release `cast_face_committed` before the card moves or remains in exile.
+    // CR 719.4: so must a prototyped form.
     if state.objects.contains_key(&object_id) {
-        let restore_swapped_face = casting_variant.restores_front_face_after_stack_exit()
-            || state
-                .objects
-                .get(&object_id)
-                .is_some_and(|obj| obj.modal_back_face);
-        if restore_swapped_face {
-            super::stack::restore_alternative_spell_normal_face(state, object_id, casting_variant);
-            if let Some(obj) = state.objects.get_mut(&object_id) {
-                obj.modal_back_face = false;
-            }
-        }
-        crate::game::zones::stamp_cast(state, object_id, |stamp| {
-            stamp.cast_face_committed = false;
-        });
+        super::casting::restore_uncast_card(state, object_id, casting_variant, true);
     }
 
     let needs_choice = match reject_action {
@@ -30832,6 +30970,7 @@ pub(super) fn apply_committed_assist(
                     "Assisting player's mana pool changed before payment applied".to_string(),
                 )
             })?;
+        super::casting::stamp_mana_spent_to_cast(state, helper, pending.object_id, &spent, 0);
         if mana_payment::has_unspent_mana_continuous_effects(state) {
             state.layers_dirty.mark_full();
         }
@@ -31028,17 +31167,25 @@ fn finalize_mana_payment_with_resume(
             ) {
                 return Ok(waiting);
             }
-        } else if let Some(waiting) = maybe_pause_for_phyrexian_choice(
-            state,
-            player,
-            source_id,
-            &mana_cost,
-            events,
-            None,
-            &HashSet::new(),
-            Some(&mana_resume),
-        ) {
-            return Ok(waiting);
+        } else {
+            // CR 601.2f-g: The total is determined before the mana window opens. Here a sacrifice
+            // for casualty has opened it early, so Trinisphere tapped in it no longer counts.
+            let pending = pending_ref.clone();
+            if let Some(waiting) = announce_life_under_minimum(state, player, &pending, events) {
+                return waiting;
+            }
+            if let Some(waiting) = maybe_pause_for_phyrexian_choice(
+                state,
+                player,
+                source_id,
+                &mana_cost,
+                events,
+                None,
+                &HashSet::new(),
+                Some(&mana_resume),
+            ) {
+                return Ok(waiting);
+            }
         }
     }
 
@@ -31408,6 +31555,7 @@ fn finalize_mana_payment_with_resume(
                     pending.object_id,
                     &pending.cost,
                     None,
+                    pending.assist_state.helper_mana(),
                     Some(&mana_resume),
                     events,
                 )? {
@@ -31658,11 +31806,16 @@ pub fn finalize_mana_payment_with_phyrexian_choices(
     phyrexian_choices: &[crate::types::game_state::ShardChoice],
     events: &mut Vec<GameEvent>,
 ) -> Result<WaitingFor, EngineError> {
+    let announces_life = announces_life_under_minimum(state, player);
     let mut pending = state
         .pending_cast
         .take()
         .ok_or_else(|| EngineError::InvalidAction("No pending cast to finalize".to_string()))?;
     ensure_pending_spell_announcement_is_live(state, &pending)?;
+    if announces_life {
+        let by_life = super::casting::symbols_paid_with_life(phyrexian_choices);
+        return pay_with_life_announced(state, player, *pending, by_life, events);
+    }
     let resumed_prepaid_actual_mana_spent = pending.prepaid_actual_mana_spent.take();
     let mut pending_for_restore = pending.clone();
     // CR 107.4f + CR 601.2h: a manually paid activation's choices are its
@@ -31960,6 +32113,7 @@ pub fn finalize_mana_payment_with_phyrexian_choices(
                     pending.object_id,
                     &pending.cost,
                     Some(phyrexian_choices),
+                    pending.assist_state.helper_mana(),
                     Some(&mana_resume),
                     events,
                 )? {
